@@ -1,0 +1,12 @@
+# Demo media kept in the working copy but not part of the deployed app.
+luminamed_ai_explainer.mp4
+narration_script.md
+voice/
+
+# Local-only
+.venv/
+__pycache__/
+*.db
+*.db-journal
+*.sqlite3
+tests/

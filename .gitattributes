@@ -1,0 +1,7 @@
+# Build-config files the Railway builder parses line by line. With
+# core.autocrlf=true (the Windows default) a checkout would give these CRLF
+# endings, and a trailing \r breaks the Procfile start command the same way a
+# UTF-8 BOM did. Force LF regardless of platform.
+Procfile text eol=lf
+runtime.txt text eol=lf
+*.sh text eol=lf
