@@ -183,7 +183,12 @@ export default function PatientPortal() {
                 <div className="text-center">
                   <div className="inline-block animate-spin rounded-full h-16 w-16 border-4 border-indigo-200 border-t-indigo-600 mb-4"></div>
                   <p className="text-lg font-medium text-gray-700">AI is analyzing your report...</p>
-                  <p className="text-sm text-gray-500 mt-2">This may take a few moments</p>
+                  {/* The upstream takes minutes, not moments. Saying "a few
+                      moments" makes a working request look broken and invites
+                      the reader to reload and start the wait over. */}
+                  <p className="text-sm text-gray-500 mt-2">
+                    This usually takes one to two minutes. Please keep this page open.
+                  </p>
                 </div>
               </div>
             )}
