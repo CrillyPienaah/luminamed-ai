@@ -42,6 +42,32 @@ MODALITY_LABELS = {
     "mammography": "Mammography (MG)",
 }
 
+# Display names for anatomical regions. The selectable values come from the
+# API's coding options, so this only has to spell them, not decide them; an
+# unlisted value falls back to its own text rather than disappearing.
+REGION_LABELS = {
+    "chest": "Chest",
+    "abdomen": "Abdomen",
+    "retroperitoneum": "Retroperitoneum (kidneys, adrenals)",
+    "head": "Head",
+    "spine": "Spine",
+    "extremity": "Extremity",
+    "pelvis": "Pelvis",
+    "breast": "Breast",
+    "unknown": "Not specified",
+}
+
+# Diagnosis coding is not attempted at all. The agent that used to do it
+# returned the same hardcoded ICD-10 code for every study regardless of what
+# the image showed, so it was switched off rather than left to look plausible.
+ICD_NOT_PERFORMED = "Not generated. This system does not assign diagnosis codes."
+
+
+def region_label(value) -> str:
+    text = str(value or "unknown")
+    return REGION_LABELS.get(text, text.replace("_", " ").title())
+
+
 SEVERITY_META = {
     "normal": ("Normal", "#3FB97F"),
     "mild": ("Mild", "#E0B341"),
@@ -256,7 +282,16 @@ def api_call(method: str, path: str, **kwargs) -> tuple[bool, object]:
             "keys configured as API_KEYS on the API."
         )
     if response.status_code == 404:
-        return False, "That study is no longer in the worklist."
+        # Only the worklist routes address a study. A 404 on anything else is
+        # a route this API does not serve -- usually a portal newer than the
+        # API it is pointed at -- and saying "no longer in the worklist" sends
+        # the reader looking for a missing report instead of a version skew.
+        if path.startswith("/v1/reports/"):
+            return False, "That study is no longer in the worklist."
+        return False, (
+            f"The API at {API_BASE_URL} does not serve {path}. It is likely "
+            f"running an older version than this portal."
+        )
     if response.status_code == 409:
         return False, (
             "This report has already been finalised. A signed report cannot be "
@@ -272,6 +307,17 @@ def api_call(method: str, path: str, **kwargs) -> tuple[bool, object]:
     if isinstance(detail, list) and detail:  # FastAPI validation errors
         detail = detail[0].get("msg")
     return False, str(detail or f"Request failed ({response.status_code}).")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_coding_options() -> tuple[bool, object]:
+    """Regions and exam details the API's CPT table can answer for.
+
+    Fetched rather than hardcoded here: the portal offering a combination the
+    table has no code for would produce exactly the silent gap this is meant
+    to close. Cached because it only changes when the table does.
+    """
+    return api_call("GET", "/v1/coding/options")
 
 
 def fetch_worklist() -> tuple[bool, object]:
@@ -347,6 +393,7 @@ def stored_to_report(detail: dict) -> dict:
         "impression": detail.get("impression") or "",
         "icd_codes": detail.get("icd_codes") or [],
         "cpt_codes": detail.get("cpt_codes") or [],
+        "coding_note": detail.get("coding_note") or "",
         "metadata": {
             "study_id": detail.get("study_id"),
             "modality": detail.get("modality"),
@@ -414,6 +461,7 @@ def report_to_text(report: dict) -> str:
         "",
         f"Study ID    : {metadata.get('study_id', '--')}",
         f"Modality    : {MODALITY_LABELS.get(metadata.get('modality'), metadata.get('modality', '--'))}",
+        f"Region      : {region_label(metadata.get('anatomical_region'))}",
         f"Generated   : {fmt_timestamp(report.get('generated_at'))}",
         f"Status      : {STATUS_META.get(report.get('status', 'draft'), ('Preliminary',))[0]}",
         "",
@@ -448,11 +496,15 @@ def report_to_text(report: dict) -> str:
     cpt = report.get("cpt_codes") or []
     lines += [
         "CODING",
-        f"ICD-10: {', '.join(icd) if icd else 'Not generated.'}",
-        f"CPT   : {', '.join(cpt) if cpt else 'Not generated.'}",
-        "",
-        "AUTOMATED QUALITY CHECK",
+        f"ICD-10: {', '.join(icd) if icd else ICD_NOT_PERFORMED}",
+        f"CPT   : {', '.join(cpt) if cpt else 'None.'}",
     ]
+    # Why there is or is not a CPT code. Without it an empty field reads as
+    # "nothing to bill" rather than "the exam detail needed was not recorded".
+    coding_note = report.get("coding_note")
+    if coding_note:
+        lines.append(f"        {coding_note}")
+    lines += ["", "AUTOMATED QUALITY CHECK"]
 
     verification = metadata.get("verification_status")
     if verification:
@@ -519,7 +571,7 @@ def render_report_document(report: dict):
         meta_strip([
             ("Study ID", metadata.get("study_id", "--")),
             ("Modality", MODALITY_LABELS.get(modality, modality)),
-            ("Region", "Not specified" if region == "unknown" else region.title()),
+            ("Region", region_label(region)),
             ("Generated", fmt_timestamp(report.get("generated_at"))),
             ("Status", status_chip(report.get("status"))),
         ]),
@@ -566,14 +618,14 @@ def render_qa_panel(report: dict):
         rows.append(("Image-support check", chip("Not performed", "#8B97A8")))
 
     rows.append((
-        "ICD-10",
+        "ICD-10 (diagnosis)",
         f'<span class="lm-qa-v">{", ".join(icd)}</span>' if icd
-        else chip("Not generated", "#8B97A8"),
+        else chip("Not performed", "#8B97A8"),
     ))
     rows.append((
-        "CPT",
+        "CPT (procedure)",
         f'<span class="lm-qa-v">{", ".join(cpt)}</span>' if cpt
-        else chip("Not generated", "#8B97A8"),
+        else chip("None", "#8B97A8"),
     ))
     rows.append((
         "Processing time",
@@ -593,6 +645,15 @@ def render_qa_panel(report: dict):
             "Statements the quality check could not support from the image:\n\n"
             + "\n".join(f"- {claim}" for claim in claims)
         )
+
+    # Says why the CPT row reads as it does. Without it, an empty code field
+    # looks like "nothing to bill" instead of "the exam detail that picks the
+    # code was not recorded", and a populated one looks already validated.
+    coding_note = report.get("coding_note")
+    if coding_note:
+        st.caption(f"CPT: {coding_note}")
+    if not icd:
+        st.caption(f"ICD-10: {ICD_NOT_PERFORMED}")
 
     st.caption(
         "Confidence figures are the model's own estimates, not measurements "
@@ -725,6 +786,54 @@ with tab_new:
             key="modality_select",
         )
 
+        # Region and exam detail are what a procedure code is chosen by. They
+        # are not inferred from the image: a CPT code describes the exam that
+        # was performed, so it has to be recorded, not guessed. Leaving either
+        # blank yields no code and a note saying so.
+        options_ok, options = fetch_coding_options()
+        modality_options = (
+            (options.get("modalities") or {}).get(selected_modality, {})
+            if options_ok and isinstance(options, dict) else {}
+        )
+        region_choices = list((modality_options.get("regions") or {}).keys())
+        detail_prompt = modality_options.get("exam_detail_prompt") or "exam detail"
+
+        selected_region = st.selectbox(
+            "Region examined",
+            ["unknown"] + region_choices,
+            format_func=region_label,
+            key="region_select",
+            help="Recorded on the report and used to look up the procedure "
+                 "code. Not inferred from the image.",
+        )
+
+        detail_choices = (
+            (modality_options.get("regions") or {}).get(selected_region) or []
+        )
+        if detail_choices:
+            selected_detail = st.selectbox(
+                f"Exam detail ({detail_prompt})",
+                [""] + detail_choices,
+                format_func=lambda d: (
+                    "Not recorded" if not d
+                    else (options.get("labels") or {}).get(d, d)
+                ),
+                key="exam_detail_select",
+            )
+        else:
+            selected_detail = ""
+            if not options_ok:
+                st.caption(
+                    "Procedure-code options unavailable: "
+                    f"{options}. The report will be generated without a "
+                    "procedure code."
+                )
+            elif selected_region != "unknown":
+                st.caption(
+                    "No validated procedure code exists for this combination, "
+                    "so none will be assigned."
+                )
+
         clinical_hint = st.text_area(
             "Clinical indication",
             placeholder="e.g. 54F, persistent cough and fever for 3 weeks. "
@@ -787,6 +896,8 @@ with tab_new:
             data = {
                 "clinical_hint": clinical_hint or "No clinical context provided",
                 "modality": selected_modality,
+                "region": selected_region,
+                "exam_detail": selected_detail,
             }
 
             start_time = time.time()
