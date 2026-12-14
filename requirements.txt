@@ -15,12 +15,29 @@ langgraph==0.2.59
 google-generativeai==0.8.3
 
 # Database
-sqlalchemy==2.0.36
+sqlalchemy==2.0.59
 alembic==1.14.0
 psycopg2-binary==2.9.10
 
 # Vector Store
 qdrant-client==1.12.1
+
+# RAG embeddings.
+# services/rag/embeddings.py imports this at module level. It was declared in
+# pyproject.toml but missing here, so every deployment installed from this file
+# raised ImportError inside the findings agent, which swallows it and generates
+# ungrounded reports. The failure was silent: retrieval was off in production.
+#
+# fastembed runs all-MiniLM-L6-v2 through ONNX Runtime. sentence-transformers
+# gives the same vectors but requires PyTorch: measured on disk, that stack is
+# 776 MB installed even with the CPU-only torch wheel, against 123 MB here, to
+# embed one clinical indication per study. The default Linux torch wheel also
+# bundles CUDA, which a Railway container has no use for.
+#
+# The ONNX weights (~90 MB) are fetched on first use. Set FASTEMBED_CACHE_DIR
+# to a mounted volume, or bake them into the image, so a container with an
+# ephemeral filesystem does not re-download them on every cold start.
+fastembed==0.9.1
 
 # Monitoring
 prometheus-client==0.19.0

@@ -19,3 +19,8 @@ test_data/
 # Node
 node_modules/
 .next/
+
+# Local report store (SQLite). Contains study content -- never commit.
+*.db
+*.db-journal
+*.sqlite3

@@ -1,6 +1,8 @@
 """Qdrant vector store client."""
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, VectorParams, PointStruct
+from qdrant_client.models import (
+    Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams,
+)
 from typing import List, Dict, Optional
 import uuid
 
@@ -10,12 +12,35 @@ from services.rag.embeddings import get_embedder
 
 settings = get_settings()
 
+# Below this cosine similarity a passage is not about the query. The knowledge
+# base is small and narrow, so an unfiltered nearest-neighbour lookup always
+# returns something: without a floor, a brain MRI retrieves chest-radiograph
+# passages and they are handed to the model as "Medical Reference".
+#
+# Calibrated against the ten loaded passages with all-MiniLM-L6-v2 as served by
+# fastembed. Best score for a matching indication: 0.40 (pneumonia), 0.66
+# (pneumothorax), 0.40 (pulmonary oedema). Best score for an indication the base
+# does not cover: 0.26 (intracranial haemorrhage), 0.24 (renal calculus), 0.28
+# (meniscal tear), and 0.23 for the empty "No clinical context provided"
+# default. 0.35 sits in the gap, and the separation is asserted in
+# tests/unit/test_rag.py. Re-measure if the knowledge base or the model change.
+#
+# These figures are within 0.01 of the same measurement taken through
+# sentence-transformers, which is why swapping to the ONNX runtime did not move
+# the threshold.
+DEFAULT_SCORE_THRESHOLD = 0.35
+
 
 class MedicalKnowledgeStore:
     """Vector store for medical knowledge."""
     
     def __init__(self):
-        self.client = QdrantClient(url=settings.qdrant_url)
+        # The API key was configurable but never passed, so a managed Qdrant
+        # Cloud instance rejected every request.
+        self.client = QdrantClient(
+            url=settings.qdrant_url,
+            api_key=settings.qdrant_api_key or None,
+        )
         self.collection_name = settings.qdrant_collection
         self.embedder = get_embedder()
         self._ensure_collection()
@@ -67,19 +92,35 @@ class MedicalKnowledgeStore:
         self,
         query: str,
         limit: int = 3,
-        score_threshold: float = 0.5
+        score_threshold: float = DEFAULT_SCORE_THRESHOLD,
+        modality: Optional[str] = None,
     ) -> List[Dict]:
-        """Search for relevant knowledge."""
+        """Search for relevant knowledge.
+
+        Args:
+            modality: restrict results to passages recorded against this
+                modality. The knowledge base is currently chest radiography
+                only, so without this a CT or MR study retrieves radiograph
+                guidance that does not apply to it.
+        """
         query_embedding = self.embedder.embed_text(query)
-        
-        # Use the correct API for qdrant-client 1.16.1
+
+        query_filter = None
+        if modality:
+            query_filter = Filter(must=[
+                FieldCondition(
+                    key="modality", match=MatchValue(value=modality.lower())
+                )
+            ])
+
         results = self.client.query_points(
             collection_name=self.collection_name,
             query=query_embedding,
             limit=limit,
-            score_threshold=score_threshold
+            score_threshold=score_threshold,
+            query_filter=query_filter,
         )
-        
+
         # results is a QueryResponse object with .points attribute
         return [
             {
