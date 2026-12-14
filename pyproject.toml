@@ -7,7 +7,13 @@ readme = "README.md"
 packages = [{include = "apps"}, {include = "packages"}, {include = "services"}]
 
 [tool.poetry.dependencies]
-python = "^3.11"
+# Railway builds this service with Poetry, so this file is what production
+# installs; runtime.txt pins the interpreter to 3.11.9. The upper bound is not
+# cosmetic: fastembed declares different numpy and pillow floors per Python
+# version (3.13 wants numpy>=2.1, 3.14 wants numpy>=2.3), and a "^3.11" range
+# forces Poetry to satisfy all of them at once, which no lock file can do
+# alongside the numpy 1.26 pin below. Raise this only together with numpy.
+python = ">=3.11,<3.13"
 fastapi = "^0.109.0"
 uvicorn = {extras = ["standard"], version = "^0.27.0"}
 pydantic = "^2.5.0"
@@ -23,13 +29,17 @@ qdrant-client = "^1.7.0"
 # only reason this project depended on PyTorch.
 fastembed = "^0.9.1"
 pydicom = "^2.4.0"
-pillow = "^10.2.0"
+# fastembed needs pillow>=10.3.0 on 3.11/3.12, so the old ^10.2.0 floor was
+# below what it accepts. 11.0.0 is also what requirements.txt pins.
+pillow = "^11.0.0"
 numpy = "^1.26.0"
 redis = "^5.0.0"
 python-dotenv = "^1.0.0"
 # Report store. Present in requirements.txt but missing here: a Poetry install
 # would import services.storage and fail at startup.
-sqlalchemy = "^2.0.59"
+# Held to the 2.0 series on purpose. "^2.0.59" lets Poetry resolve 2.1.x, which
+# the storage layer has never been run against; the tests pass on 2.0.59.
+sqlalchemy = "~2.0.59"
 alembic = "^1.14.0"
 psycopg2-binary = "^2.9.10"
 
