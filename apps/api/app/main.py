@@ -161,6 +161,23 @@ async def _read_upload_within_limit(upload: UploadFile) -> bytes:
     return b"".join(chunks)
 
 
+def _is_rate_limited(error: Exception) -> bool:
+    """Whether a model call failed because of quota or rate limiting.
+
+    Google raises ResourceExhausted, OpenAI RateLimitError, and langchain
+    re-raises whichever the configured provider produced. Rather than import
+    every provider's exception type, match the signals they all carry.
+    """
+    text = f"{type(error).__name__} {error}".lower()
+    return (
+        "resourceexhausted" in text
+        or "ratelimit" in text
+        or "429" in text
+        or "exceeded your current quota" in text
+        or "rate limit" in text
+    )
+
+
 def _technique_line(modality: Modality, region: AnatomicalRegion,
                     exam_detail: str) -> str:
     """Describe the exam from what was recorded about it.
@@ -586,6 +603,18 @@ Be clear, compassionate, and accurate. Don't add medical advice beyond what's in
     except Exception as e:
         ERRORS.labels(endpoint="/v1/explain", error_type=type(e).__name__).inc()
         log.error("Explanation failed", error=str(e))
+
+        # A model quota or rate limit is temporary and the caller should try
+        # again; a 500 tells them the service is broken and invites them to
+        # give up or keep hammering it. Matched on the error text because
+        # langchain re-raises the provider's exception type, which differs by
+        # provider and is not worth importing here.
+        if _is_rate_limited(e):
+            raise HTTPException(
+                status_code=429,
+                detail="The explanation service is temporarily over its "
+                       "capacity limit. Please try again later.",
+            )
         raise HTTPException(status_code=500, detail="Explanation failed.")
 
 @app.post("/v1/analyze-dicom", dependencies=PROTECTED)

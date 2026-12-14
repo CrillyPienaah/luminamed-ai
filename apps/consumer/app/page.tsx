@@ -36,7 +36,13 @@ export default function PatientPortal() {
         const data = await response.json();
         setExplanation(data);
       } else if (response.status === 429) {
-        setError("Too many requests right now. Please wait a moment and try again.");
+        // The proxy writes this one: it distinguishes "busy, retry later"
+        // from "broken", which matters to someone waiting on their results.
+        const data = await response.json().catch(() => null);
+        setError(
+          data?.detail ??
+            "The explanation service is busy right now. Please try again in a little while."
+        );
       } else {
         setError("Unable to generate an explanation right now. Please try again later.");
       }
