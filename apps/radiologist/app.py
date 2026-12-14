@@ -282,7 +282,16 @@ def api_call(method: str, path: str, **kwargs) -> tuple[bool, object]:
             "keys configured as API_KEYS on the API."
         )
     if response.status_code == 404:
-        return False, "That study is no longer in the worklist."
+        # Only the worklist routes address a study. A 404 on anything else is
+        # a route this API does not serve -- usually a portal newer than the
+        # API it is pointed at -- and saying "no longer in the worklist" sends
+        # the reader looking for a missing report instead of a version skew.
+        if path.startswith("/v1/reports/"):
+            return False, "That study is no longer in the worklist."
+        return False, (
+            f"The API at {API_BASE_URL} does not serve {path}. It is likely "
+            f"running an older version than this portal."
+        )
     if response.status_code == 409:
         return False, (
             "This report has already been finalised. A signed report cannot be "
