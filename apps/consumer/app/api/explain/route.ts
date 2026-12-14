@@ -15,6 +15,19 @@ const API_URL =
 
 const API_KEY = process.env.LUMINAMED_API_KEY;
 
+// The upstream makes two model calls. Measured against production it took
+// ~250s before those calls were parallelised and should now be roughly half
+// that, but a cold container or a slow model response still pushes well past
+// a minute. The previous 60s abort meant the proxy gave up on work that was
+// going to succeed, and the patient saw "could not reach the service" for a
+// request that was merely slow.
+const UPSTREAM_TIMEOUT_MS = Number(
+  process.env.LUMINAMED_UPSTREAM_TIMEOUT_MS ?? 240_000
+);
+
+// Node must be allowed to hold the request open for at least as long.
+export const maxDuration = 300;
+
 export async function POST(request: Request) {
   if (!API_KEY) {
     console.error("LUMINAMED_API_KEY is not configured");
@@ -39,7 +52,7 @@ export async function POST(request: Request) {
         "X-API-Key": API_KEY,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
 
     const text = await upstream.text();

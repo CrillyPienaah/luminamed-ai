@@ -1,4 +1,5 @@
 """LuminaMed AI - FastAPI Application."""
+import asyncio
 import time
 import base64
 import hmac
@@ -30,6 +31,7 @@ from packages.types import (
     RadiologyReport, ReportMetadata, Finding,
     Modality, AnatomicalRegion, VerificationResult
 )
+from services.explain import terms_in
 from services.inference.agent_graph import get_report_graph
 from services.storage import create_report, init_db, session_scope
 from apps.api.app.routers import reports as reports_router
@@ -548,29 +550,25 @@ Task:
 
 Be clear, compassionate, and accurate. Don't add medical advice beyond what's in the report."""
 
-        response = await run_in_threadpool(
-            llm.invoke, [HumanMessage(content=prompt)]
+        summary_prompt = f"In 1-2 sentences, what is the main takeaway from this report?\n\n{request.report_text}"
+
+        # The explanation and the summary are independent -- neither reads the
+        # other's output -- so they are issued together. Run in sequence this
+        # endpoint took ~250s against production, which is past the point where
+        # a patient waiting on a page assumes it has broken.
+        response, summary_response = await asyncio.gather(
+            run_in_threadpool(llm.invoke, [HumanMessage(content=prompt)]),
+            run_in_threadpool(llm.invoke, [HumanMessage(content=summary_prompt)]),
         )
         plain_text = response.content
-        
-        # Common radiology terms glossary
-        key_terms = {
-            "consolidation": "An area where the lung is filled with fluid or infection instead of air",
-            "infiltrate": "Abnormal substance in the lung, often infection or inflammation",
-            "pneumothorax": "Collapsed lung - air has leaked into the space around the lung",
-            "pleural effusion": "Fluid buildup around the lung",
-            "cardiomegaly": "Enlarged heart",
-            "atelectasis": "Part of the lung has collapsed or isn't inflating properly",
-            "costophrenic angle": "The corner where your diaphragm meets your chest wall",
-            "cardiac silhouette": "The outline of your heart on the X-ray"
-        }
-        
-        # Generate brief summary
-        summary_prompt = f"In 1-2 sentences, what is the main takeaway from this report?\n\n{request.report_text}"
-        summary_response = await run_in_threadpool(
-            llm.invoke, [HumanMessage(content=summary_prompt)]
-        )
-        
+
+        # Only terms the report actually contains. This used to be a fixed
+        # chest-radiography glossary returned with every explanation, so a
+        # patient whose renal ultrasound was clear received definitions of
+        # pneumothorax and cardiomegaly -- serious conditions, none of them in
+        # their report and none of them relating to a kidney.
+        key_terms = terms_in(request.report_text)
+
         processing_time = time.perf_counter() - start_time
         LATENCY.labels(endpoint="/v1/explain").observe(processing_time)
         
