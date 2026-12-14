@@ -657,9 +657,13 @@ with st.sidebar:
 
     st.divider()
     st.markdown("###### Reporting radiologist")
-    st.session_state.radiologist_name = st.text_input(
+    # Let the widget own the value via `key`. Assigning a widget's return value
+    # back into st.session_state while the widget itself is unkeyed makes
+    # Streamlit raise KeyError on its own internal widget id ("...-None") when
+    # it rebuilds filtered_state. The default is seeded by the setdefault above.
+    st.text_input(
         "Name and credentials",
-        value=st.session_state.radiologist_name,
+        key="radiologist_name",
         placeholder="Dr A. Mensah, FRCPC",
         label_visibility="collapsed",
     )
