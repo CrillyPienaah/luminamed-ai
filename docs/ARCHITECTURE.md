@@ -1,16 +1,29 @@
 # LuminaMed AI - System Architecture
 
-**Version**: 0.1.0  
-**Last Updated**: December 2025  
+**Version**: 0.1.0
+**Last Updated**: December 2026
 **Author**: Christopher Crilly Pienaah
+
+> **Status: research preview.** This document describes what is built. Where
+> something is designed but not implemented, it says so. Nothing here should be
+> read as a validated capability — the system has not been clinically evaluated
+> and is not a regulated medical device.
 
 ---
 
 ## 🎯 Executive Summary
 
-LuminaMed AI is a microservices-based platform for radiology report generation, combining multi-agent AI orchestration with retrieval-augmented generation (RAG) to produce verifiable, citation-backed medical reports.
+LuminaMed AI generates draft radiology reports by running a vision-language
+model through a four-stage agent graph, then puts the draft in front of a
+radiologist who edits and signs it. The signed report, the model's original
+draft, and every edit in between are kept as a record.
 
-**Core Innovation**: Multi-agent verification architecture reduces hallucinations from 8% to <3% through explicit knowledge grounding and cross-validation.
+The design bet is that the valuable artefact is not the generated text but the
+**gap between what the model wrote and what a human signed**. That gap is
+measurable, auditable, and is what the report store exists to capture.
+
+A separate path renders the same report as a plain-language explanation for the
+patient who received the scan.
 
 ---
 
@@ -20,29 +33,36 @@ LuminaMed AI is a microservices-based platform for radiology report generation, 
 
 **Responsibilities:**
 - Request routing and validation
-- Authentication and authorization (future)
-- Rate limiting and throttling
+- API-client authentication (`X-API-Key`)
+- Per-IP rate limiting
 - Metrics collection (Prometheus)
-- Structured logging (JSON format)
+- Structured logging (JSON)
 
 **Endpoints:**
-- `POST /v1/report` - Generate radiology report from image
-- `POST /v1/explain` - Translate report to plain language
-- `POST /v1/analyze-dicom` - Process DICOM files with AI overlay
-- `GET /health` - Health check
-- `GET /metrics` - Prometheus metrics
 
-**Technology Stack:**
-- FastAPI 0.109+
-- Uvicorn (ASGI server)
-- Pydantic 2.5+ (data validation)
-- Python 3.11+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/report` | Generate a report from an image |
+| `POST /v1/explain` | Translate a report to plain language |
+| `POST /v1/analyze-dicom` | Decode and analyse a DICOM study |
+| `GET /v1/reports` | Worklist, newest first |
+| `GET /v1/reports/{id}` | One report, including the model's draft |
+| `PATCH /v1/reports/{id}` | Apply an attributed edit (409 once signed) |
+| `POST /v1/reports/{id}/finalise` | Sign off against a named radiologist |
+| `GET /v1/reports/{id}/audit` | Full history of one report |
+| `GET /health`, `GET /metrics` | Liveness and Prometheus scrape |
+
+Everything except `/health` and `/metrics` requires an API key. Authentication
+**fails closed**: with `REQUIRE_AUTH=true` and no keys configured, protected
+endpoints return 503 rather than falling open.
+
+**Technology Stack:** FastAPI 0.115, Uvicorn, Pydantic 2.10, Python 3.11
 
 ---
 
 ### 2. Multi-Agent Orchestration (LangGraph)
 
-**Architecture Pattern**: Directed Acyclic Graph (DAG) with stateful execution
+**Architecture Pattern**: linear `StateGraph` with a shared state dictionary.
 
 **Agent Flow:**
 ```
@@ -51,27 +71,24 @@ LuminaMed AI is a microservices-based platform for radiology report generation, 
 └──────┬──────┘
        │
 ┌──────▼──────────┐
-│ Findings Agent  │ ← Queries RAG knowledge base
-│ - Extract obs.  │ ← Analyzes image (multimodal)
-│ - Location      │ ← Generates structured findings
+│ Findings Agent  │ ← Retrieval, scoped to the study's modality
+│ - Extract obs.  │ ← Analyses image (multimodal)
+│ - Location      │ ← Returns structured JSON
 └──────┬──────────┘
        │
 ┌──────▼──────────┐
-│Impression Agent │ ← Synthesizes findings
-│ - Summarize     │ ← Addresses clinical question
-│ - Recommend     │ ← Professional terminology
+│Impression Agent │ ← Synthesises findings
+│ - Summarise     │ ← Addresses the clinical question
 └──────┬──────────┘
        │
 ┌──────▼──────────┐
-│ Coding Agent    │ ← Generates ICD-10/CPT codes
-│ - Diagnosis     │ ← Based on findings + modality
-│ - Procedure     │
+│ Coding Agent    │ ← STUB: returns empty lists
 └──────┬──────────┘
        │
 ┌──────▼──────────┐
-│Verification Agent│← Cross-checks findings vs image
-│ - Hallucination │ ← Computes confidence scores
-│ - Confidence    │ ← Identifies unsupported claims
+│Verification Agent│← Re-reads the draft against the image
+│ - Unsupported   │ ← Flags claims it cannot support
+│   claims        │
 └──────┬──────────┘
        │
 ┌──────▼──────┐
@@ -79,313 +96,406 @@ LuminaMed AI is a microservices-based platform for radiology report generation, 
 └──────────────┘
 ```
 
-**State Management:**
-- Shared state dictionary passed between agents
-- Immutable message history
-- Metadata tracking (tokens, latency, errors)
+**On the Coding Agent.** It is deliberately inert. It previously returned
+`R91.8` / `71046` for every study regardless of modality or findings, which
+meant fabricated billing codes on MRI and ultrasound exams. Emitting nothing is
+the correct behaviour until a real coder exists and has been validated.
 
-**Error Handling:**
-- Graceful degradation (skip failed agents)
-- Retry logic with exponential backoff
-- Comprehensive error logging
+**Failure behaviour.** The agents' value is in being distrusted, so failures
+resolve towards *less* confidence, never more:
+
+| Failure | Result |
+|---|---|
+| Findings output unparseable | `severity: "unknown"`, confidence `0.0`, `supported_by_image: false` — **never** `"normal"` |
+| Verification disabled, unparseable or errored | `is_verified: false` |
+| Retrieval unavailable | Generation proceeds ungrounded; the skip is logged at warning level |
+| Provider timeout or rate limit | Bounded retries, then an error — not an unbounded backoff that presents as a hang |
+
+The findings path is the one that matters most. An unparseable response once
+defaulted to `"normal"`, and the DICOM overlay coloured by
+`severity != 'normal'`, so a parse failure rendered a clean, green, confident
+study.
 
 ---
 
-### 3. RAG Knowledge System
+### 3. Report Store
 
-**Vector Database**: Qdrant 1.7+
+**Technology**: SQLAlchemy 2.0. SQLite locally, PostgreSQL in deployment
+(`postgres://` URLs from Railway and Heroku are rewritten before SQLAlchemy
+sees them).
 
-**Knowledge Sources:**
-- RadLex ontology (radiology terminology)
-- Clinical guidelines (ACR protocols)
-- Sample findings database (50+ documents)
-- Medical literature abstracts
+Two invariants shape the schema:
+
+1. **The model's draft is never overwritten.** It is snapshotted to
+   `Report.ai_draft` at creation. What the system proposed can always be
+   compared against what a human signed.
+2. **Every change is an event with an actor.** Generation, each edit, and the
+   attestation are rows in `report_events` with a timestamp and a name.
+
+**Lifecycle:**
+```
+generated (preliminary)
+     ↓  PATCH, attributed to an editor
+   edited  ──────────────┐
+     ↓  POST /finalise   │ repeatable
+  finalised (read-only) ←┘
+     ↓
+  further edits rejected with 409
+```
+
+Finalising requires a named attesting radiologist; a blank name is refused.
+The finalise event records whether the signed content differed from the
+model's draft.
+
+**Schema management is `create_all()` on startup.** This is adequate while
+there is no stored data and **must move to Alembic before there is**:
+`create_all` adds missing tables but will not alter an existing one, so a
+column change fails silently.
+
+---
+
+### 4. Retrieval (RAG)
+
+**Vector Database**: Qdrant
+**Embeddings**: `all-MiniLM-L6-v2` via fastembed (ONNX Runtime), 384
+dimensions, cosine distance
+
+**Knowledge base: 10 passages, all chest radiography.** They are hardcoded in
+`services/rag/load_knowledge.py` — normal findings, pneumonia, pneumothorax,
+cardiomegaly, pleural effusion, pulmonary oedema, atelectasis, rib fracture,
+lung nodule, COPD. There is no ontology import, no guideline corpus and no
+literature ingestion.
 
 **Pipeline:**
 ```
-Medical Document
+Passage (stored whole; no chunking)
       ↓
-Text Chunking (512 tokens)
+Embedding (fastembed / ONNX all-MiniLM-L6-v2)
       ↓
-Embedding (SentenceTransformers all-MiniLM-L6-v2)
+Qdrant (384 dims, COSINE)
       ↓
-Vector Storage (Qdrant, 384 dimensions, COSINE similarity)
+Query: clinical indication, filtered to the study's modality
       ↓
-Semantic Search (query_points API, score_threshold=0.5)
+score_threshold = 0.35, top K = 3
       ↓
-Top-K Retrieval (K=3 for findings agent)
-      ↓
-Context Injection into Agent Prompts
+Context injected into the findings prompt, with source attribution
 ```
 
-**Retrieval Strategy:**
-- Query: Clinical context + modality
-- Filters: Modality-specific knowledge
-- Re-ranking: By relevance score
-- Citation: Source attribution for all retrieved docs
+**Why the modality filter and the score floor matter.** Every passage is
+`modality: xray`. An unfiltered nearest-neighbour lookup always returns
+*something*, so a brain MR would retrieve chest-radiograph passages and receive
+them labelled `Medical Reference:` under an instruction to cite them. That is
+worse than no grounding at all.
+
+The 0.35 floor is measured, not chosen. Against the loaded passages:
+
+| Indication | Best score |
+|---|---|
+| cough and fever, rule out pneumonia | 0.40 |
+| pleuritic chest pain, query pneumothorax | 0.66 |
+| heart failure, assess pulmonary oedema | 0.40 |
+| headache, rule out intracranial haemorrhage | 0.26 |
+| right flank pain, query renal calculus | 0.24 |
+| knee pain, query meniscal tear | 0.28 |
+| *(the empty `"No clinical context provided"` default)* | 0.23 |
+
+0.35 sits in the gap. The separation is asserted in `tests/unit/test_rag.py`
+against the real model, so it breaks loudly if the knowledge base or the
+embedding model change.
+
+**Not implemented**: chunking, re-ranking, query expansion, hybrid search.
+A non-chest study retrieves nothing — by design, now, rather than by accident.
 
 ---
 
-### 4. DICOM Processing Service
+### 5. DICOM Processing
 
 **Capabilities:**
-- DICOM file parsing (pydicom)
-- Pixel array extraction with fallback handling
-- Metadata extraction (patient ID, modality, study date)
-- Format conversion (DICOM → PNG)
-- Base64 encoding for API transmission
+- Parsing via pydicom, compatible with both 2.x and 3.x pixel APIs
+- Modality LUT (`RescaleSlope` / `RescaleIntercept` → Hounsfield units)
+- VOI windowing: the DICOM PS3.3 C.11.2.1.2.1 LINEAR transform, with presets
+  for lung, mediastinum, bone, brain, abdomen, liver, soft tissue and angio
+- MONOCHROME1 inversion; multi-frame series; colour (`SamplesPerPixel > 1`)
+- Percentile stretch fallback when no window is recorded
+- PHI stripping: patient name, ID and study dates removed from headers before
+  they leave the process (`STRIP_PHI`, on by default)
 
-**Orthanc Integration:**
-- DICOMweb (WADO-RS, QIDO-RS, STOW-RS)
-- Local PACS for development
-- REST API for study/series queries
+**Why windowing is not cosmetic.** Without a modality LUT and a window, CT is
+rendered by min/max across the full stored range. Measured on a synthetic
+phantom, 40 HU against 60 HU — the difference between normal and abnormal soft
+tissue — separated by **1.3 grey levels**. With a soft-tissue window applied,
+**13.0**. The model was being shown an image in which the finding was not
+visible.
+
+Quantisation rounds rather than truncates; truncation lost the top of the range
+on MONOCHROME1 inversion.
+
+**Known limits**: only the middle frame of a multi-slice series is analysed.
+There is no 3D or volumetric reasoning.
+
+**Orthanc**: a service exists in `docker-compose.yml` for local development.
+There is **no DICOMweb client code** — no WADO-RS, QIDO-RS or STOW-RS
+integration. Studies are uploaded by file.
 
 ---
 
-### 5. User Interfaces
+### 6. User Interfaces
 
 #### Radiologist Portal (Streamlit)
 
-**Features:**
-- Image upload with drag-and-drop
-- Real-time progress tracking (4 agent stages)
-- Report review and editing
-- Approval workflow (Draft → Approved)
-- Analytics dashboard (5 chart types)
-- Session statistics
+- Upload, with server-side DICOM rendering
+- Report shown in ACR dictation order: clinical indication → technique →
+  comparison → findings → impression
+- Worklist, read from and written to the API — **not** browser session state.
+  A report generated on one machine is readable on another, and an attestation
+  survives a page reload
+- Editing through a row editor covering every finding; edits and sign-off are
+  both disabled until a radiologist name is entered, because an unattributed
+  write has nothing to record
+- "Model's original draft" panel on any report edited before signing
+- Audit trail per report
+- Quality tab: verification outcomes, severity distribution in clinical order,
+  and **edited-before-signing**, which is the oversight figure that matters
 
-**State Management:**
-- Streamlit session_state
-- Report persistence across tabs
-- Real-time metric updates
+#### Patient Portal (Next.js 15)
 
-#### Patient Portal (Next.js 14)
-
-**Features:**
-- Report input (paste/upload)
-- Reading level selection (6th, 8th, 12th grade)
-- Plain-language explanations
-- Medical glossary (8 common terms)
-- Print-friendly formatting
-
-**Technology:**
-- App Router architecture
-- Server-side rendering (SSR)
-- Tailwind CSS styling
-- Client-side state (React hooks)
+- Report input, reading-level selection, plain-language explanation
+- Medical glossary built from the API response
+- Requests proxied through a server-side route so the API key is never exposed
+  to the browser
+- Renders **only** fields the API actually returns. An earlier version read
+  `plain_explanation` and `next_steps`, which the API has never returned, so
+  hardcoded reassurance fired on every request regardless of findings
 
 #### AI Overlay Viewer (HTML5)
 
-**Features:**
-- Medical image display
-- Bounding box overlays
-- Interactive findings (click to highlight)
-- Color-coded severity (green/yellow/red)
-- Confidence badges
+Canvas rendering of a study with per-finding highlighting.
 
-**Technology:**
-- Canvas API for drawing
-- Base64 image rendering
-- JavaScript event handling
+**Bounding boxes are disabled.** They were previously generated as a fixed
+diagonal staircase unrelated to image content. Localisation needs a real
+detection model before anything is drawn on a medical image.
 
 ---
 
 ## 🔄 Data Flow
 
-### Report Generation Flow
+### Report Generation
 ```
-1. User uploads image (PNG/JPEG/DICOM)
+1. Upload (PNG/JPEG/DICOM)
         ↓
-2. API validates file type and size
+2. Content type, modality and window validated — before the body is read
         ↓
-3. DICOM converted to PNG (if applicable)
+3. DICOM decoded: modality LUT → window → inversion → 8-bit PNG
         ↓
-4. Image encoded to base64
+4. Downscaled to 1536px, then base64 encoded
         ↓
-5. LangGraph invokes agent sequence:
-   a. Findings Agent queries RAG (3 docs)
-   b. Gemini analyzes image + knowledge context
-   c. Structured findings extracted
-   d. Impression Agent synthesizes
-   e. Coding Agent assigns ICD-10/CPT
-   f. Verification Agent cross-checks
+5. LangGraph agent sequence:
+   a. Retrieval, scoped to modality
+   b. Gemini analyses image + context → structured JSON findings
+   c. Impression synthesised
+   d. Coding skipped (stub)
+   e. Verification re-reads the draft against the image
         ↓
-6. Structured report constructed (Pydantic models)
+6. Report assembled (Pydantic) and written to the report store,
+   with the draft snapshotted
         ↓
-7. Response returned with metadata
-        ↓
-8. UI displays report with expandable sections
+7. Returned to the caller and visible in the worklist
 ```
 
-### Explanation Flow
+Downscaling matters because a request makes two image-carrying calls. A phone
+screenshot at 1080×2400 reduces to 691×1536 — 41% of the pixels — with no loss
+of diagnostic content.
+
+### Explanation
 ```
-1. Patient pastes report text
-        ↓
-2. Reading level selected (grade 6/8/12)
-        ↓
-3. API receives request
-        ↓
-4. Gemini invoked with level-specific prompt
-        ↓
-5. Plain-language explanation generated
-        ↓
-6. Medical glossary populated
-        ↓
-7. Summary extracted (1-2 sentences)
-        ↓
-8. Response rendered in UI
+Report text + reading level → Gemini → plain-language explanation
+                                     → glossary
+                                     → 1-2 sentence summary
 ```
+
+Reading level accepts both `basic`/`intermediate`/`advanced` and
+`grade6`/`grade8`/`grade12`. The web client sent the first vocabulary while the
+API only understood the second, so the selector silently did nothing.
 
 ---
 
 ## 🔒 Security Architecture
 
-### Authentication (Production-Ready, Not Yet Enabled)
-```
-User → JWT Token → API Gateway → Role-Based Access Control
-                                        ↓
-                            [Radiologist, Patient, Admin]
-```
+### Implemented
 
-### Data Protection
+| Control | Detail |
+|---|---|
+| API-client authentication | `X-API-Key`, constant-time comparison, fails closed with 503 when enabled but unconfigured |
+| Rate limiting | Per-IP fixed window (default 20 / 60s) with `Retry-After` |
+| CORS | Restricted to configured origins, credentials off |
+| Upload limits | Chunked reads aborted at the ceiling; empty bodies rejected |
+| Error disclosure | Generic details; exception text can carry paths, prompts and provider errors |
+| DICOM PHI | Patient name, ID and study dates stripped from headers |
+| Audit trail | Generation, edits and attestation recorded with actor and timestamp |
+| Secret handling | The patient portal's API key is server-side only, never `NEXT_PUBLIC_` |
 
-- **In Transit**: HTTPS/TLS 1.3 (production)
-- **At Rest**: Encrypted volumes (Docker)
-- **PHI Handling**: Auto-detection + de-identification ready
-- **Audit Logging**: All operations logged to append-only files
+### Not implemented
 
-### Rate Limiting
+These are listed so they are not assumed:
 
-- Per-user: 10 requests/minute
-- Burst allowance: 20 requests
-- Redis-based distributed rate limiting
+- **No user authentication.** Only API clients are authenticated. The
+  radiologist name on an attestation is a text field with no identity behind
+  it. There is no JWT, no RBAC and no session management.
+- **No encryption at rest** beyond whatever the database provides.
+- **Rate limiting is in-process**, not Redis-backed. It is correct for a single
+  instance and must move before running more than one replica.
+- **No regulatory compliance.** Not HIPAA-, PIPEDA- or PHIPA-assessed. For
+  Canadian patients the applicable regime is PIPEDA plus provincial health
+  privacy law; in Ghana, the Data Protection Act 2012 (Act 843).
+- **No data residency control.** Images are sent to Google. A Canadian
+  deployment would need Vertex AI in `northamerica-northeast1` / `-2`.
+- **Reports contain clinical text.** The store persists findings, impressions
+  and the free-text clinical indication. DICOM header stripping does not
+  change this.
 
 ---
 
 ## 📊 Monitoring & Observability
 
 ### Metrics (Prometheus)
+
+Three series are exported. That is the complete list:
 ```python
-# Request metrics
-luminamed_requests_total{endpoint="/v1/report", method="POST"}
-luminamed_request_latency_seconds{endpoint="/v1/report"}
-luminamed_errors_total{endpoint="/v1/report", error_type="ValidationError"}
-
-# AI metrics
-luminamed_agent_execution_time{agent="findings"}
-luminamed_hallucination_score{study_id="..."}
-luminamed_verification_confidence{study_id="..."}
-
-# Infrastructure metrics
-luminamed_qdrant_search_latency
-luminamed_redis_cache_hits
+luminamed_requests_total{endpoint, method}
+luminamed_request_latency_seconds{endpoint}
+luminamed_errors_total{endpoint, error_type}
 ```
 
-### Logging (Structlog)
+Per-agent timing, verification-score and vector-search metrics are **not**
+instrumented.
+
+### Logging (Structlog, JSON to stdout)
 ```json
 {
-  "timestamp": "2025-12-06T03:22:36.885643Z",
+  "timestamp": "2026-12-14T08:22:07.086998Z",
   "level": "info",
   "event": "Report generated successfully",
-  "study_id": "study_1764966938927",
+  "study_id": "study_1765000000001",
   "processing_time_ms": 17234,
-  "verification_passed": true,
-  "hallucination_score": 0.08
+  "verification_passed": true
 }
 ```
 
+Filenames are deliberately not logged — they routinely carry patient
+identifiers.
+
 ---
 
-## 🚀 Scalability Considerations
+## 🚀 Scalability
 
-### Current Capacity
+**No load testing has been done.** The figures a previous version of this
+document gave for concurrency, p95 vector-search latency and throughput were
+not measured. They are removed rather than restated.
 
-- **Concurrent requests**: 10-15 (FastAPI workers=4)
-- **Vector search**: <100ms p95 latency
-- **Report generation**: 15-20s average
-- **Storage**: Unlimited (Qdrant auto-scales)
+What is known from the structure:
 
-### Scaling Strategies
+- Report generation makes **three sequential model calls**, two carrying the
+  image. Latency is dominated by the provider, in the region of 15-25 seconds.
+- The rate limiter holds state in process, so horizontal scaling needs Redis
+  first.
+- SQLite is the default store. On an ephemeral container filesystem the
+  worklist is wiped on every redeploy; PostgreSQL is required for any
+  deployment that must retain reports.
+- Redis appears in configuration but **no caching or queue is implemented**.
 
-**Horizontal Scaling:**
-- Load balancer (Nginx/Traefik)
-- Multiple API replicas (Kubernetes)
-- Distributed caching (Redis Cluster)
-- Vector DB sharding (Qdrant collections)
-
-**Vertical Scaling:**
-- GPU inference (vLLM for model serving)
-- Larger embedding models (BiomedCLIP)
-- In-memory caching (Redis)
-
-**Optimization:**
-- Result caching (86400s TTL)
-- Batch processing for multiple studies
-- Async agent execution (parallel where possible)
-- Model quantization (future)
+### Paths if scale becomes real
+- Redis-backed rate limiting and result caching
+- Async or parallel agent execution where the graph allows
+- Read replicas for the worklist
+- Batched embedding at knowledge-load time
 
 ---
 
 ## 🔧 Configuration
 
-### Environment Variables
+See `.env.example` for the full list.
 
-See `.env.example` for all configuration options. Key variables:
 ```bash
-# Model Configuration
-MODEL_PROVIDER=google
-GOOGLE_API_KEY=your-api-key
-MODEL_NAME=models/gemini-flash-latest
-MODEL_TEMPERATURE=0.1
+# Model
+GOOGLE_API_KEY=...
+MODEL_NAME=gemini-2.0-flash-exp   # a preview build: low quota, retired without notice
+LLM_REQUEST_TIMEOUT_SECONDS=90
+LLM_MAX_RETRIES=2
 
-# Vector Database
+# Auth (required — endpoints return 503 without it)
+API_KEYS=...
+REQUIRE_AUTH=true
+
+# Report store
+DATABASE_URL=sqlite:///./luminamed.db
+
+# Retrieval (optional; degrades gracefully)
 QDRANT_URL=http://localhost:6333
-QDRANT_COLLECTION=radiology_knowledge
+QDRANT_API_KEY=
+FASTEMBED_CACHE_DIR=              # mount this, or ~90MB re-downloads on cold start
 
-# Feature Flags
-USE_MULTIMODAL=true
-ENABLE_VERIFICATION=true
-HALLUCINATION_THRESHOLD=0.15
+# Privacy
+STRIP_PHI=true
 ```
+
+`MODEL_NAME` defaults to a preview build. Preview models carry low free-tier
+quotas and are retired without notice; a quota rejection is retried with
+backoff inside the client, which is a common cause of apparent hangs. Prefer a
+GA model id in deployment.
+
+---
+
+## ⚠️ Known Limitations
+
+1. **Not clinically validated.** No reader study, no labelled test set, no
+   comparison against radiologist ground truth.
+2. **Confidence figures are the model's self-estimates**, not accuracy against
+   a reference standard.
+3. **The knowledge base is 10 chest-radiograph passages.** Other modalities
+   retrieve nothing.
+4. **Billing codes are not generated.**
+5. **No lesion localisation.** No bounding boxes, no segmentation.
+6. **Single-frame analysis** of multi-slice studies.
+7. **Schema migrations are not set up** — see the Report Store section.
+8. **No prior-study comparison.** Every report is read in isolation, which is
+   not how radiology is practised.
 
 ---
 
 ## 🛣️ Future Enhancements
 
-### Short-Term (1-3 months)
+### Short-term
+- [ ] Alembic migrations (**blocking for any real data**)
+- [ ] PostgreSQL in deployment (**blocking for retention**)
+- [ ] GA model id in place of the preview build
+- [ ] Knowledge base beyond chest radiography
+- [ ] FHIR `DiagnosticReport` output (not started)
 
-- [ ] FHIR integration (DiagnosticReport resources)
-- [ ] Real-time collaboration (CRDT with Yjs)
-- [ ] Enhanced DICOM viewer (full OHIF integration)
-- [ ] Voice dictation for radiologists
-- [ ] Multi-language support (Spanish, Mandarin)
+### Medium-term
+- [ ] Real user authentication and role-based access
+- [ ] Redis-backed rate limiting and caching
+- [ ] Data residency via regional Vertex AI inference
+- [ ] Prior-study retrieval and comparison
+- [ ] Voice dictation
+- [ ] Multi-language patient explanations
 
-### Medium-Term (3-6 months)
-
-- [ ] Custom fine-tuned models (LoRA on MedGemma)
-- [ ] Federated learning across hospitals
-- [ ] Advanced hallucination detection (ReXTrust integration)
-- [ ] Clinical decision support (CDS Hooks)
-- [ ] EHR integration (Epic, Cerner APIs)
-
-### Long-Term (6-12 months)
-
-- [ ] FDA 510(k) clearance submission
-- [ ] Multi-site clinical validation
-- [ ] Advanced 3D visualization (WebGPU rendering)
-- [ ] Automated quality assurance dashboard
-- [ ] Platform API for third-party integrations
+### Long-term
+- [ ] Clinical validation against a labelled dataset
+- [ ] Lesion localisation with a real detection model
+- [ ] EHR integration (Epic, Cerner)
+- [ ] Regulatory pathway assessment — Health Canada SaMD, FDA 510(k)
 
 ---
 
 ## 📚 References
 
-1. LangGraph Documentation: https://langchain-ai.github.io/langgraph/
-2. Qdrant Vector Database: https://qdrant.tech/documentation/
-3. OHIF Viewer: https://docs.ohif.org/
-4. Orthanc DICOM Server: https://www.orthanc-server.com/
-5. FDA AI/ML Guidance: https://www.fda.gov/medical-devices/software-medical-device-samd/
+1. LangGraph: https://langchain-ai.github.io/langgraph/
+2. Qdrant: https://qdrant.tech/documentation/
+3. fastembed: https://qdrant.github.io/fastembed/
+4. DICOM PS3.3 C.11.2 (VOI LUT): https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.2.html
+5. Health Canada, Software as a Medical Device: https://www.canada.ca/en/health-canada/services/drugs-health-products/medical-devices/application-information/guidance-documents/software-medical-device-guidance-document.html
+6. FDA AI/ML guidance: https://www.fda.gov/medical-devices/software-medical-device-samd/
 
 ---
 
-**Last Updated**: December 6, 2025
+**Last Updated**: December 14, 2026
