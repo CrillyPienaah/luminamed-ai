@@ -1,599 +1,1247 @@
-"""LuminaMed AI - Radiologist Portal."""
-import streamlit as st
-import requests
-import time
-from PIL import Image
+"""LuminaMed AI - Radiologist Portal.
+
+Report layout follows the conventional diagnostic radiology order (clinical
+indication, technique, comparison, findings, impression) so a reader can scan
+it the way they scan a dictated report.
+"""
 import io
 import json
-from datetime import datetime
+import os
+import time
+from datetime import datetime, timezone
 
-# Page config
+import pandas as pd
+import requests
+import streamlit as st
+from PIL import Image
+
+APP_VERSION = "0.1.0"
+
 st.set_page_config(
     page_title="LuminaMed - Radiologist Portal",
-    page_icon="🩻",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# API Configuration
-import os
 API_BASE_URL = os.getenv("API_URL", "https://luminamed-ai-production.up.railway.app")
 
-# Custom CSS
-st.markdown("""
+# A report runs three model calls, two of them carrying the image, so 60s was
+# routinely too short and surfaced as "the AI is taking longer than expected".
+REQUEST_TIMEOUT_SECONDS = int(os.getenv("API_TIMEOUT_SECONDS", "180"))
+
+# Sent as X-API-Key. The API refuses unauthenticated requests.
+API_KEY = os.getenv("LUMINAMED_API_KEY", "")
+
+MODALITIES = ["xray", "ct", "mri", "ultrasound", "mammography"]
+
+MODALITY_LABELS = {
+    "xray": "Radiograph (XR)",
+    "ct": "Computed Tomography (CT)",
+    "mri": "Magnetic Resonance (MR)",
+    "ultrasound": "Ultrasound (US)",
+    "mammography": "Mammography (MG)",
+}
+
+SEVERITY_META = {
+    "normal": ("Normal", "#3FB97F"),
+    "mild": ("Mild", "#E0B341"),
+    "moderate": ("Moderate", "#E08B41"),
+    "severe": ("Severe", "#E05A5A"),
+    "unknown": ("Unclassified", "#8B97A8"),
+}
+
+STATUS_META = {
+    "draft": ("Preliminary", "#E0B341"),
+    "approved": ("Finalised", "#3FB97F"),
+}
+
+
+# --------------------------------------------------------------------------
+# Styling
+# --------------------------------------------------------------------------
+
+st.markdown(
+    """
 <style>
-    .main-header {
-        font-size: 2.5rem;
-        font-weight: bold;
-        color: #1f77b4;
-        margin-bottom: 0.5rem;
-    }
-    .metric-card {
-        background-color: #f0f2f6;
-        padding: 1rem;
-        border-radius: 0.5rem;
-        margin: 0.5rem 0;
-    }
-    .success-box {
-        background-color: #d4edda;
-        border: 1px solid #c3e6cb;
-        padding: 1rem;
-        border-radius: 0.5rem;
-        color: #155724;
-    }
-    .warning-box {
-        background-color: #fff3cd;
-        border: 1px solid #ffeaa7;
-        padding: 1rem;
-        border-radius: 0.5rem;
-        color: #856404;
-    }
+  :root {
+    --surface:   #171E26;
+    --surface-2: #1E2631;
+    --border:    #2A3441;
+    --muted:     #8B97A8;
+    --accent:    #4C8DFF;
+  }
+
+  .block-container { padding-top: 2.2rem; max-width: 1500px; }
+  footer, #MainMenu { visibility: hidden; }
+
+  /* Masthead */
+  .lm-masthead {
+    display: flex; align-items: baseline; gap: .75rem;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: .9rem; margin-bottom: .4rem;
+  }
+  .lm-title { font-size: 1.45rem; font-weight: 650; letter-spacing: -.01em; }
+  .lm-sub   { color: var(--muted); font-size: .85rem; }
+
+  /* Use-restriction banner */
+  .lm-banner {
+    background: rgba(224,179,65,.09);
+    border: 1px solid rgba(224,179,65,.35);
+    border-left: 3px solid #E0B341;
+    border-radius: 4px; padding: .6rem .85rem; margin: .9rem 0 1.3rem 0;
+    font-size: .82rem; color: #E8D9A8; line-height: 1.5;
+  }
+
+  /* Report document */
+  .lm-doc {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px; padding: 1.5rem 1.7rem; margin-bottom: 1rem;
+  }
+  .lm-sec {
+    font-size: .72rem; font-weight: 700; letter-spacing: .13em;
+    text-transform: uppercase; color: var(--muted);
+    margin: 1.4rem 0 .5rem 0; padding-bottom: .3rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .lm-sec:first-child { margin-top: 0; }
+  .lm-body { font-size: .94rem; line-height: 1.65; white-space: pre-line; }
+  .lm-none { color: var(--muted); font-style: italic; font-size: .9rem; }
+
+  /* Study header strip */
+  .lm-meta { display: flex; flex-wrap: wrap; gap: 2.2rem; margin-bottom: .3rem; }
+  .lm-meta-k {
+    font-size: .68rem; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: .18rem;
+  }
+  .lm-meta-v { font-size: .9rem; font-variant-numeric: tabular-nums; }
+
+  /* Findings */
+  .lm-finding {
+    border-left: 2px solid var(--border);
+    padding: .1rem 0 .1rem .9rem; margin: .9rem 0;
+  }
+  .lm-finding-h {
+    display: flex; align-items: center; gap: .55rem;
+    margin-bottom: .3rem; flex-wrap: wrap;
+  }
+  .lm-loc { font-size: .82rem; color: var(--muted); }
+
+  /* Chips */
+  .lm-chip {
+    display: inline-block; padding: .12rem .5rem; border-radius: 3px;
+    font-size: .68rem; font-weight: 650; letter-spacing: .07em;
+    text-transform: uppercase; border: 1px solid;
+  }
+  .lm-conf {
+    font-size: .74rem; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* QA panel */
+  .lm-qa {
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 1rem 1.2rem; background: var(--surface-2);
+  }
+  .lm-qa-row {
+    display: flex; justify-content: space-between;
+    padding: .35rem 0; font-size: .86rem;
+    border-bottom: 1px solid rgba(42,52,65,.6);
+  }
+  .lm-qa-row:last-child { border-bottom: none; }
+  .lm-qa-k { color: var(--muted); }
+  .lm-qa-v { font-variant-numeric: tabular-nums; }
+
+  /* Attestation */
+  .lm-attest {
+    border: 1px solid rgba(63,185,127,.3);
+    background: rgba(63,185,127,.06);
+    border-radius: 6px; padding: .9rem 1.1rem;
+    font-size: .84rem; line-height: 1.6;
+  }
+
+  .lm-empty {
+    border: 1px dashed var(--border); border-radius: 6px;
+    padding: 2.5rem 1rem; text-align: center; color: var(--muted);
+    font-size: .9rem;
+  }
+
+  div[data-testid="stMetricValue"] { font-size: 1.5rem; }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# Initialize session state
-if 'reports' not in st.session_state:
-    st.session_state.reports = []
-if 'current_report' not in st.session_state:
-    st.session_state.current_report = None
-if 'report_status' not in st.session_state:
-    st.session_state.report_status = "draft"
 
-# Sidebar
-with st.sidebar:
-    st.image("https://via.placeholder.com/150x50/1f77b4/ffffff?text=LuminaMed+AI", use_column_width=True)
-    st.markdown("---")
-    
-    st.subheader("📊 Session Statistics")
-    col1, col2 = st.columns(2)
-    with col1:
-        st.metric("Reports Generated", len(st.session_state.reports))
-    with col2:
-        approved_count = sum(1 for r in st.session_state.reports if r.get('status') == 'approved')
-        st.metric("Approved", approved_count)
-    
-    st.markdown("---")
-    st.subheader("⚙️ Settings")
-    
-    modality = st.selectbox(
-        "Default Modality",
-        ["xray", "ct", "mri", "ultrasound"],
-        index=0
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def show_image(image, caption=None):
+    """Render an image full-width across Streamlit versions.
+
+    st.image took use_column_width until 1.41 and use_container_width after;
+    the pinned version here is 1.29, so the newer name must not be assumed.
+    """
+    try:
+        st.image(image, caption=caption, use_container_width=True)
+    except TypeError:
+        st.image(image, caption=caption, use_column_width=True)
+
+
+def chip(label: str, colour: str) -> str:
+    return (
+        f'<span class="lm-chip" style="color:{colour};border-color:{colour}55;'
+        f'background:{colour}14">{label}</span>'
     )
-    
-    auto_verify = st.checkbox("Auto-verify reports", value=True)
-    show_citations = st.checkbox("Show knowledge citations", value=True)
-    
-    st.markdown("---")
-    st.caption("LuminaMed AI v0.1.0")
-    st.caption("Multi-agent radiology report generation")
 
-# Main header
-st.markdown('<p class="main-header">🩻 Radiologist Portal</p>', unsafe_allow_html=True)
-st.markdown("Generate AI-powered radiology reports with verifiable citations")
 
-# Tabs
-tab1, tab2, tab3 = st.tabs(["📤 Generate Report", "📋 Review Reports", "📊 Analytics"])
+def severity_chip(severity) -> str:
+    key = str(severity or "unknown").lower()
+    label, colour = SEVERITY_META.get(key, SEVERITY_META["unknown"])
+    return chip(label, colour)
 
-with tab1:
-    st.subheader("Upload Medical Image")
-    
-    col1, col2 = st.columns([1, 1])
-    
-    with col1:
-        uploaded_file = st.file_uploader(
-            "Choose an image file",
-            type=["png", "jpg", "jpeg", "dcm"],
-            help="Supported formats: PNG, JPEG, DICOM"
+
+def status_chip(status) -> str:
+    key = str(status or "draft").lower()
+    label, colour = STATUS_META.get(key, STATUS_META["draft"])
+    return chip(label, colour)
+
+
+def api_headers() -> dict:
+    return {"X-API-Key": API_KEY} if API_KEY else {}
+
+
+# --------------------------------------------------------------------------
+# Worklist API client
+#
+# The worklist is served by the API, not held in the browser session. A report
+# generated on one machine is readable on another, and an attestation survives
+# a page reload -- which is the whole point of recording who signed it.
+# --------------------------------------------------------------------------
+
+WORKLIST_TIMEOUT_SECONDS = 20
+
+
+def api_call(method: str, path: str, **kwargs) -> tuple[bool, object]:
+    """Call the worklist API.
+
+    Returns ``(ok, payload)`` on success and ``(False, message)`` otherwise, so
+    callers render an error instead of raising inside a Streamlit rerun.
+    """
+    try:
+        response = requests.request(
+            method,
+            f"{API_BASE_URL}{path}",
+            headers=api_headers(),
+            timeout=WORKLIST_TIMEOUT_SECONDS,
+            **kwargs,
         )
-        
-        clinical_hint = st.text_area(
-            "Clinical Indication / History",
-            placeholder="e.g., Patient with persistent cough and fever...",
-            height=100
-        )
-        
-        selected_modality = st.selectbox(
-            "Image Modality",
-            ["xray", "ct", "mri", "ultrasound"],
-            index=0,
-            key="modality_select"
-        )
-        
-        generate_btn = st.button("🚀 Generate Report", type="primary", use_container_width=True)
-    
-    with col2:
-        if uploaded_file:
-            st.markdown("**Image Preview:**")
-            try:
-                image = Image.open(uploaded_file)
-                st.image(image, use_column_width=True)
-                
-                # Image metadata
-                st.caption(f"Filename: {uploaded_file.name}")
-                st.caption(f"Size: {uploaded_file.size / 1024:.1f} KB")
-            except Exception as e:
-                st.error(f"Error loading image: {str(e)}")
-    
-    # Generate report
-    if generate_btn and uploaded_file:
-        with st.spinner("🤖 AI agents are analyzing the image..."):
-            progress_bar = st.progress(0)
-            status_text = st.empty()
-            
-            try:
-                # Reset file pointer
-                uploaded_file.seek(0)
-                
-                # Prepare request
-                files = {
-                    "image": (uploaded_file.name, uploaded_file, uploaded_file.type)
-                }
-                data = {
-                    "clinical_hint": clinical_hint or "No clinical context provided",
-                    "modality": selected_modality
-                }
-                
-                # Simulate agent progress
-                status_text.text("🔍 Findings Agent analyzing image...")
-                progress_bar.progress(25)
-                time.sleep(0.5)
-                
-                status_text.text("📝 Impression Agent synthesizing summary...")
-                progress_bar.progress(50)
-                
-                # Call API
-                start_time = time.time()
-                response = requests.post(
-                    f"{API_BASE_URL}/v1/report",
-                    files=files,
-                    data=data,
-                    timeout=60
-                )
-                
-                status_text.text("🏥 Coding Agent generating ICD/CPT codes...")
-                progress_bar.progress(75)
-                time.sleep(0.5)
-                
-                status_text.text("✅ Verification Agent checking for hallucinations...")
-                progress_bar.progress(90)
-                
-                elapsed_time = time.time() - start_time
-                
-                if response.status_code == 200:
-                    progress_bar.progress(100)
-                    status_text.empty()
-                    
-                    report_data = response.json()
-                    report_data['generated_at'] = datetime.now().isoformat()
-                    report_data['status'] = 'draft'
-                    report_data['elapsed_time'] = elapsed_time
-                    
-                    # Store in session
-                    st.session_state.reports.append(report_data)
-                    st.session_state.current_report = report_data
-                    
-                    st.success(f"✅ Report generated successfully in {elapsed_time:.1f} seconds!")
-                    
-                    # Display report preview
-                    st.markdown("---")
-                    st.subheader("📄 Generated Report Preview")
-                    
-                    with st.expander("🔍 Findings", expanded=True):
-                        for idx, finding in enumerate(report_data['findings'], 1):
-                            st.markdown(f"**Finding {idx}:**")
-                            st.write(finding['text'])
-                            st.caption(f"Confidence: {finding['confidence']:.2%}")
-                    
-                    with st.expander("💡 Impression"):
-                        st.write(report_data['impression'])
-                    
-                    with st.expander("🏥 Medical Codes"):
-                        col1, col2 = st.columns(2)
-                        with col1:
-                            st.markdown("**ICD-10 Codes:**")
-                            for code in report_data['icd_codes']:
-                                st.code(code)
-                        with col2:
-                            st.markdown("**CPT Codes:**")
-                            for code in report_data['cpt_codes']:
-                                st.code(code)
-                    
-                    if report_data['metadata'].get('verification_status'):
-                        verification = report_data['metadata']['verification_status']
-                        with st.expander("🔬 Verification Results"):
-                            col1, col2, col3 = st.columns(3)
-                            with col1:
-                                st.metric("Verified", "✅" if verification['is_verified'] else "❌")
-                            with col2:
-                                st.metric("Confidence", f"{verification['confidence']:.1%}")
-                            with col3:
-                                st.metric("Hallucination Score", f"{verification['hallucination_score']:.1%}")
-                    
-                    st.info("💡 Go to the **Review Reports** tab to edit and approve this report.")
-                    
-                else:
-                    st.error(f"❌ Error: {response.status_code} - {response.text}")
-                    
-            except requests.exceptions.Timeout:
-                st.error("⏱️ Request timed out. The AI is taking longer than expected.")
-            except Exception as e:
-                st.error(f"❌ Error generating report: {str(e)}")
-            finally:
-                progress_bar.empty()
-                status_text.empty()
+    except requests.exceptions.Timeout:
+        return False, f"The API did not respond within {WORKLIST_TIMEOUT_SECONDS}s."
+    except requests.exceptions.ConnectionError:
+        return False, f"Could not reach the API at {API_BASE_URL}."
+    except Exception as e:  # noqa: BLE001 - surfaced to the operator
+        return False, f"Unexpected error: {e}"
 
-with tab2:
-    st.subheader("📋 Review Generated Reports")
-    
-    if not st.session_state.reports:
-        st.info("No reports generated yet. Upload an image in the 'Generate Report' tab to get started.")
+    if response.status_code == 200:
+        try:
+            return True, response.json()
+        except ValueError:
+            return False, "The API returned a response that was not JSON."
+
+    if response.status_code == 401:
+        return False, (
+            "Not authorised. Set LUMINAMED_API_KEY on this app to one of the "
+            "keys configured as API_KEYS on the API."
+        )
+    if response.status_code == 404:
+        return False, "That study is no longer in the worklist."
+    if response.status_code == 409:
+        return False, (
+            "This report has already been finalised. A signed report cannot be "
+            "changed; reload the worklist to see the signed version."
+        )
+    if response.status_code == 429:
+        return False, "Rate limited. Wait a moment and try again."
+
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        detail = None
+    if isinstance(detail, list) and detail:  # FastAPI validation errors
+        detail = detail[0].get("msg")
+    return False, str(detail or f"Request failed ({response.status_code}).")
+
+
+def fetch_worklist() -> tuple[bool, object]:
+    return api_call("GET", "/v1/reports", params={"limit": 100})
+
+
+def fetch_report(study_id: str) -> tuple[bool, object]:
+    return api_call("GET", f"/v1/reports/{study_id}")
+
+
+def fetch_audit(study_id: str) -> tuple[bool, object]:
+    return api_call("GET", f"/v1/reports/{study_id}/audit")
+
+
+def save_report(study_id: str, actor: str, findings: list, impression: str):
+    return api_call(
+        "PATCH", f"/v1/reports/{study_id}",
+        json={"actor": actor, "findings": findings, "impression": impression},
+    )
+
+
+def finalise_report(study_id: str, actor: str) -> tuple[bool, object]:
+    return api_call(
+        "POST", f"/v1/reports/{study_id}/finalise", json={"actor": actor}
+    )
+
+
+def audit_detail(detail) -> str:
+    """Summarise one audit event's payload in a single readable line.
+
+    An edit records the whole before-state, which is far too much for a table
+    cell; what a reader needs there is what changed, not what it was.
+    """
+    detail = detail or {}
+    parts = []
+
+    findings = detail.get("findings")
+    if isinstance(findings, dict):
+        parts.append(
+            f"findings {findings.get('before_count', '?')} → "
+            f"{findings.get('after_count', '?')}"
+        )
+    if isinstance(detail.get("impression"), dict):
+        parts.append("impression rewritten")
+
+    labels = {
+        "model_version": "model",
+        "finding_count": "findings",
+        "verified": "image check passed",
+        "edited_from_ai_draft": "edited before signing",
+    }
+    for key, label in labels.items():
+        if key in detail and not isinstance(detail[key], (dict, list)):
+            value = detail[key]
+            if isinstance(value, bool):
+                value = "yes" if value else "no"
+            parts.append(f"{label}: {value}")
+
+    return ", ".join(parts) or "--"
+
+
+def stored_to_report(detail: dict) -> dict:
+    """Adapt a stored report into the shape the renderers already expect.
+
+    The generation endpoint nests study descriptors under ``metadata``; the
+    worklist returns them flat. Converting here keeps one rendering path for
+    both, rather than two that can drift apart.
+    """
+    return {
+        "clinical_indication": detail.get("clinical_indication"),
+        "technique": detail.get("technique"),
+        "findings": detail.get("findings") or [],
+        "impression": detail.get("impression") or "",
+        "icd_codes": detail.get("icd_codes") or [],
+        "cpt_codes": detail.get("cpt_codes") or [],
+        "metadata": {
+            "study_id": detail.get("study_id"),
+            "modality": detail.get("modality"),
+            "anatomical_region": detail.get("anatomical_region"),
+            "model_version": detail.get("model_version"),
+            "processing_time_ms": detail.get("processing_time_ms", 0),
+            "verification_status": detail.get("verification"),
+        },
+        # The portal's own vocabulary predates the store's; mapped rather than
+        # renamed so saved reports and freshly generated ones render alike.
+        "status": "approved" if detail.get("status") == "finalised" else "draft",
+        "approved_by": detail.get("approved_by"),
+        "approved_at": detail.get("approved_at"),
+        "generated_at": detail.get("created_at"),
+        "ai_draft": detail.get("ai_draft") or {},
+        "edited_from_ai_draft": bool(detail.get("edited_from_ai_draft")),
+    }
+
+
+def _clean_text(value) -> str:
+    """Editor cells come back as NaN when a dynamic row is left blank."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    return str(value).strip()
+
+
+def _clean_confidence(value) -> float:
+    """Coerce an edited confidence into [0.0, 1.0], defaulting to 0.0."""
+    try:
+        if value is None or pd.isna(value):
+            return 0.0
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def fmt_timestamp(value) -> str:
+    if not value:
+        return "--"
+    try:
+        return datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return str(value)[:16]
+
+
+def meta_strip(pairs) -> str:
+    cells = "".join(
+        f'<div><div class="lm-meta-k">{k}</div>'
+        f'<div class="lm-meta-v">{v}</div></div>'
+        for k, v in pairs
+    )
+    return f'<div class="lm-meta">{cells}</div>'
+
+
+def report_to_text(report: dict) -> str:
+    """Render the report as plain text, in dictation order."""
+    metadata = report.get("metadata", {})
+    lines = [
+        "LUMINAMED AI - PRELIMINARY REPORT",
+        "AI-generated. Research use only. Not for diagnostic use.",
+        "",
+        f"Study ID    : {metadata.get('study_id', '--')}",
+        f"Modality    : {MODALITY_LABELS.get(metadata.get('modality'), metadata.get('modality', '--'))}",
+        f"Generated   : {fmt_timestamp(report.get('generated_at'))}",
+        f"Status      : {STATUS_META.get(report.get('status', 'draft'), ('Preliminary',))[0]}",
+        "",
+        "CLINICAL INDICATION",
+        report.get("clinical_indication") or "Not provided.",
+        "",
+        "TECHNIQUE",
+        report.get("technique") or "Not recorded.",
+        "",
+        "COMPARISON",
+        "None available.",
+        "",
+        "FINDINGS",
+    ]
+
+    findings = report.get("findings") or []
+    if findings:
+        for i, finding in enumerate(findings, 1):
+            severity = SEVERITY_META.get(
+                str(finding.get("severity", "unknown")).lower(),
+                SEVERITY_META["unknown"],
+            )[0]
+            location = finding.get("location") or "Site not specified"
+            lines.append(f"{i}. [{severity}] {location}")
+            lines.append(f"   {finding.get('text', '')}")
     else:
-        # Report selection
-        report_options = [
-            f"Report {i+1} - {r['metadata']['study_id']} ({r['status']})"
-            for i, r in enumerate(st.session_state.reports)
+        lines.append("None reported.")
+
+    lines += ["", "IMPRESSION", report.get("impression") or "Not generated.", ""]
+
+    icd = report.get("icd_codes") or []
+    cpt = report.get("cpt_codes") or []
+    lines += [
+        "CODING",
+        f"ICD-10: {', '.join(icd) if icd else 'Not generated.'}",
+        f"CPT   : {', '.join(cpt) if cpt else 'Not generated.'}",
+        "",
+        "AUTOMATED QUALITY CHECK",
+    ]
+
+    verification = metadata.get("verification_status")
+    if verification:
+        lines.append(
+            f"Verified: {'Yes' if verification.get('is_verified') else 'No'}"
+        )
+        lines.append(
+            f"Model self-reported confidence: {verification.get('confidence', 0):.0%}"
+        )
+        for claim in verification.get("unsupported_claims") or []:
+            lines.append(f"  - Unsupported: {claim}")
+    else:
+        lines.append("Not performed.")
+
+    if report.get("status") == "approved":
+        lines += [
+            "",
+            "ATTESTATION",
+            f"Reviewed and approved by: {report.get('approved_by', '--')}",
+            f"At: {fmt_timestamp(report.get('approved_at'))}",
         ]
-        
-        selected_idx = st.selectbox(
-            "Select Report to Review",
-            range(len(report_options)),
-            format_func=lambda i: report_options[i]
+
+    return "\n".join(lines)
+
+
+def render_findings(findings) -> str:
+    if not findings:
+        return '<div class="lm-none">None reported.</div>'
+
+    blocks = []
+    for finding in findings:
+        confidence = finding.get("confidence")
+        conf_html = (
+            f'<span class="lm-conf">confidence {confidence:.0%}</span>'
+            if isinstance(confidence, (int, float))
+            else ""
         )
-        
-        selected_report = st.session_state.reports[selected_idx]
-        st.session_state.current_report = st.session_state.reports[selected_idx]
+        location = finding.get("location") or "Site not specified"
+        blocks.append(
+            f'<div class="lm-finding">'
+            f'<div class="lm-finding-h">{severity_chip(finding.get("severity"))}'
+            f'<span class="lm-loc">{location}</span>{conf_html}</div>'
+            f'<div class="lm-body">{finding.get("text", "")}</div>'
+            f"</div>"
+        )
+    return "".join(blocks)
 
 
-        st.markdown("---")  # ← This line should have NO extra indentation
+def _body_or_none(value, fallback: str) -> str:
+    """Report body text, or an italicised note when the section is empty."""
+    if value:
+        return f'<div class="lm-body">{value}</div>'
+    return f'<div class="lm-none">{fallback}</div>'
 
-        # Report editor
-        col1, col2 = st.columns([2, 1])
-        
-        with col1:
-            st.markdown("### 📝 Edit Report")
-            
-            edited_impression = st.text_area(
-                "Impression",
-                value=selected_report['impression'],
-                height=150,
-                key=f"impression_{selected_idx}"
-            )
-            
-            edited_findings = st.text_area(
-                "Findings",
-                value=selected_report['findings'][0]['text'] if selected_report['findings'] else "",
-                height=200,
-                key=f"findings_{selected_idx}"
-            )
-        
-        with col2:
-            st.markdown("### ⚡ Actions")
-            
-            current_status = selected_report.get('status', 'draft')
-            st.info(f"**Current Status:** {current_status.upper()}")
-            
-            if st.button("💾 Save Changes", use_container_width=True):
-                selected_report['impression'] = edited_impression
-                if selected_report['findings']:
-                    selected_report['findings'][0]['text'] = edited_findings
-                st.success("✅ Changes saved!")
-            
-            st.markdown("---")
-            
-            if current_status == 'draft':
-                if st.button("✅ Approve Report", type="primary", use_container_width=True):
-                    selected_report['status'] = 'approved'
-                    selected_report['approved_at'] = datetime.now().isoformat()
-                    st.success("✅ Report approved!")
-                    st.rerun()
-            
-            if st.button("🗑️ Delete Report", use_container_width=True):
-                st.session_state.reports.pop(selected_idx)
-                st.success("🗑️ Report deleted!")
-                st.rerun()
-            
-            st.markdown("---")
-            
-            # Metadata
-            st.markdown("### 📊 Metadata")
-            metadata = selected_report['metadata']
-            st.caption(f"Study ID: {metadata['study_id']}")
-            st.caption(f"Modality: {metadata['modality']}")
-            st.caption(f"Processing: {metadata['processing_time_ms']}ms")
-            if 'generated_at' in selected_report:
-                st.caption(f"Generated: {selected_report['generated_at'][:19]}")
 
-with tab3:
-    st.subheader("📊 Analytics Dashboard")
-    
-    if not st.session_state.reports:
-        st.info("No data available yet. Generate some reports to see analytics.")
+def render_report_document(report: dict):
+    """Render a report in conventional diagnostic-radiology order."""
+    metadata = report.get("metadata", {})
+    modality = metadata.get("modality", "--")
+    region = metadata.get("anatomical_region") or "unknown"
+
+    parts = [
+        '<div class="lm-doc">',
+        meta_strip([
+            ("Study ID", metadata.get("study_id", "--")),
+            ("Modality", MODALITY_LABELS.get(modality, modality)),
+            ("Region", "Not specified" if region == "unknown" else region.title()),
+            ("Generated", fmt_timestamp(report.get("generated_at"))),
+            ("Status", status_chip(report.get("status"))),
+        ]),
+        '<div class="lm-sec">Clinical Indication</div>',
+        _body_or_none(report.get("clinical_indication"), "Not provided."),
+        '<div class="lm-sec">Technique</div>',
+        _body_or_none(report.get("technique"), "Not recorded."),
+        '<div class="lm-sec">Comparison</div>',
+        '<div class="lm-none">None available. Prior studies are not retrieved '
+        "by this system.</div>",
+        '<div class="lm-sec">Findings</div>',
+        render_findings(report.get("findings")),
+        '<div class="lm-sec">Impression</div>',
+        _body_or_none(report.get("impression"), "Not generated."),
+        "</div>",
+    ]
+
+    st.markdown("".join(parts), unsafe_allow_html=True)
+
+
+def render_qa_panel(report: dict):
+    """Verification and coding status, stated plainly."""
+    metadata = report.get("metadata", {})
+    verification = metadata.get("verification_status")
+    icd = report.get("icd_codes") or []
+    cpt = report.get("cpt_codes") or []
+
+    rows = []
+    if verification:
+        verified = verification.get("is_verified")
+        label, colour = (
+            ("Verified", "#3FB97F") if verified else ("Not verified", "#E0B341")
+        )
+        rows.append(("Image-support check", chip(label, colour)))
+        rows.append(
+            ("Model self-reported confidence",
+             f'<span class="lm-qa-v">{verification.get("confidence", 0):.0%}</span>')
+        )
+        rows.append(
+            ("Unsupported-claim rate",
+             f'<span class="lm-qa-v">{verification.get("hallucination_score", 0):.0%}</span>')
+        )
     else:
-        import plotly.graph_objects as go
-        import plotly.express as px
-        import pandas as pd
-        
-        # Prepare data
-        reports_df = pd.DataFrame([
-            {
-                "study_id": r['metadata']['study_id'][:16],
-                "modality": r['metadata']['modality'],
-                "status": r.get('status', 'draft'),
-                "processing_time_ms": r['metadata']['processing_time_ms'],
-                "confidence": r['metadata']['verification_status']['confidence'] if r['metadata'].get('verification_status') else 0.92,
-                "hallucination": r['metadata']['verification_status']['hallucination_score'] if r['metadata'].get('verification_status') else 0.08,
-                "timestamp": r.get('generated_at', '')
+        rows.append(("Image-support check", chip("Not performed", "#8B97A8")))
+
+    rows.append((
+        "ICD-10",
+        f'<span class="lm-qa-v">{", ".join(icd)}</span>' if icd
+        else chip("Not generated", "#8B97A8"),
+    ))
+    rows.append((
+        "CPT",
+        f'<span class="lm-qa-v">{", ".join(cpt)}</span>' if cpt
+        else chip("Not generated", "#8B97A8"),
+    ))
+    rows.append((
+        "Processing time",
+        f'<span class="lm-qa-v">{metadata.get("processing_time_ms", 0) / 1000:.1f} s</span>',
+    ))
+
+    body = "".join(
+        f'<div class="lm-qa-row"><span class="lm-qa-k">{k}</span><span>{v}</span></div>'
+        for k, v in rows
+    )
+    st.markdown(f'<div class="lm-qa">{body}</div>', unsafe_allow_html=True)
+
+    claims = (verification or {}).get("unsupported_claims") or []
+    if claims:
+        st.markdown("")
+        st.warning(
+            "Statements the quality check could not support from the image:\n\n"
+            + "\n".join(f"- {claim}" for claim in claims)
+        )
+
+    st.caption(
+        "Confidence figures are the model's own estimates, not measurements "
+        "against a validated reference standard."
+    )
+
+
+# --------------------------------------------------------------------------
+# Session state
+# --------------------------------------------------------------------------
+
+st.session_state.setdefault("radiologist_name", "")
+# The most recent generation, kept only so the New study tab can show its
+# result after the rerun. The worklist itself comes from the API.
+st.session_state.setdefault("last_report", None)
+st.session_state.setdefault("selected_study", None)
+
+worklist_ok, worklist_payload = fetch_worklist()
+summaries = worklist_payload if worklist_ok else []
+worklist_error = None if worklist_ok else str(worklist_payload)
+
+
+# --------------------------------------------------------------------------
+# Sidebar
+# --------------------------------------------------------------------------
+
+with st.sidebar:
+    st.markdown(
+        """
+<div style="display:flex;align-items:center;gap:.6rem;padding:.2rem 0 1rem 0">
+  <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
+    <rect width="32" height="32" rx="7" fill="#4C8DFF" fill-opacity="0.13"/>
+    <circle cx="16" cy="16" r="8.5" stroke="#4C8DFF" stroke-width="1.6"/>
+    <path d="M16 7.5v17M7.5 16h17" stroke="#4C8DFF" stroke-width="1.2"
+          stroke-opacity="0.55"/>
+    <circle cx="16" cy="16" r="2.6" fill="#4C8DFF"/>
+  </svg>
+  <div style="line-height:1.2">
+    <div style="font-weight:650;font-size:.95rem">LuminaMed AI</div>
+    <div style="font-size:.7rem;color:#8B97A8;letter-spacing:.06em">
+      RADIOLOGIST PORTAL</div>
+  </div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    st.divider()
+    st.markdown("###### Worklist")
+
+    if worklist_ok:
+        finalised_count = sum(1 for r in summaries if r.get("status") == "finalised")
+        col_a, col_b = st.columns(2)
+        col_a.metric("Studies", len(summaries))
+        col_b.metric("Finalised", finalised_count)
+        st.caption("Stored on the API. Reports persist across sessions.")
+    else:
+        st.caption(f":orange[Worklist unavailable. {worklist_error}]")
+
+    if st.button("Refresh", use_container_width=True):
+        st.rerun()
+
+    st.divider()
+    st.markdown("###### Reporting radiologist")
+    st.session_state.radiologist_name = st.text_input(
+        "Name and credentials",
+        value=st.session_state.radiologist_name,
+        placeholder="Dr A. Mensah, FRCPC",
+        label_visibility="collapsed",
+    )
+    st.caption(
+        "Recorded on the attestation and on every edit in the audit trail."
+    )
+
+    st.divider()
+    st.markdown("###### Connection")
+    st.caption(f"Endpoint · {API_BASE_URL.replace('https://', '')}")
+    st.caption(f"Timeout · {REQUEST_TIMEOUT_SECONDS}s")
+    st.caption(
+        "Authentication · " + ("key configured" if API_KEY else "no key set")
+    )
+    if not API_KEY:
+        st.caption(":orange[Set LUMINAMED_API_KEY to reach the API.]")
+
+    st.divider()
+    st.caption(f"Version {APP_VERSION}")
+
+
+# --------------------------------------------------------------------------
+# Masthead
+# --------------------------------------------------------------------------
+
+st.markdown(
+    '<div class="lm-masthead"><span class="lm-title">Radiologist Portal</span>'
+    '<span class="lm-sub">AI-assisted preliminary reporting</span></div>',
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    '<div class="lm-banner"><b>Research use only — not for diagnostic use.</b> '
+    "Every report produced here is preliminary and unvalidated. It must be read "
+    "against the source images and signed by a qualified radiologist before it "
+    "informs any clinical decision.</div>",
+    unsafe_allow_html=True,
+)
+
+tab_new, tab_worklist, tab_quality = st.tabs(
+    ["New study", "Worklist", "Quality"]
+)
+
+
+# --------------------------------------------------------------------------
+# New study
+# --------------------------------------------------------------------------
+
+with tab_new:
+    col_intake, col_preview = st.columns([1, 1], gap="large")
+
+    with col_intake:
+        st.markdown("###### Study details")
+
+        selected_modality = st.selectbox(
+            "Modality",
+            MODALITIES,
+            format_func=lambda m: MODALITY_LABELS[m],
+            key="modality_select",
+        )
+
+        clinical_hint = st.text_area(
+            "Clinical indication",
+            placeholder="e.g. 54F, persistent cough and fever for 3 weeks. "
+                        "Rule out pneumonia.",
+            height=110,
+        )
+        st.caption(
+            "Passed to the model verbatim. Vague or mistyped history degrades "
+            "the report."
+        )
+
+        uploaded_file = st.file_uploader(
+            "Image",
+            type=["png", "jpg", "jpeg", "dcm"],
+            help="PNG, JPEG or DICOM. Maximum 50 MB.",
+        )
+
+        generate_btn = st.button(
+            "Generate preliminary report",
+            type="primary",
+            use_container_width=True,
+            disabled=not uploaded_file,
+        )
+
+    with col_preview:
+        st.markdown("###### Image")
+        if uploaded_file:
+            try:
+                show_image(Image.open(uploaded_file))
+                st.caption(
+                    f"{uploaded_file.name} · {uploaded_file.size / 1024:.0f} KB"
+                )
+            except Exception:
+                st.markdown(
+                    '<div class="lm-empty">No preview available for this file '
+                    "type. DICOM is rendered server-side.</div>",
+                    unsafe_allow_html=True,
+                )
+                st.caption(
+                    f"{uploaded_file.name} · {uploaded_file.size / 1024:.0f} KB"
+                )
+        else:
+            st.markdown(
+                '<div class="lm-empty">No study loaded.</div>',
+                unsafe_allow_html=True,
+            )
+
+    if generate_btn and uploaded_file:
+        status_slot = st.empty()
+        status_slot.info(
+            f"Running findings, impression and quality check. "
+            f"Up to {REQUEST_TIMEOUT_SECONDS}s."
+        )
+
+        try:
+            uploaded_file.seek(0)
+            files = {
+                "image": (uploaded_file.name, uploaded_file, uploaded_file.type)
             }
-            for r in st.session_state.reports
-        ])
-        
-        # Top-level metrics
-        col1, col2, col3, col4, col5 = st.columns(5)
-        
-        with col1:
-            st.metric("Total Reports", len(st.session_state.reports))
-        
-        with col2:
-            approved = sum(1 for r in st.session_state.reports if r.get('status') == 'approved')
-            st.metric("Approved", approved, f"{approved/len(st.session_state.reports)*100:.0f}%")
-        
-        with col3:
-            avg_time = reports_df['processing_time_ms'].mean()
-            st.metric("Avg Time", f"{avg_time/1000:.1f}s")
-        
-        with col4:
-            avg_confidence = reports_df['confidence'].mean()
-            st.metric("Avg Confidence", f"{avg_confidence:.1%}")
-        
-        with col5:
-            avg_hallucination = reports_df['hallucination'].mean()
-            color = "inverse" if avg_hallucination < 0.1 else "normal"
-            st.metric("Avg Hallucination", f"{avg_hallucination:.1%}", delta=f"{-avg_hallucination:.1%}", delta_color=color)
-        
-        st.markdown("---")
-        
-        # Charts in tabs
-        chart_tab1, chart_tab2, chart_tab3, chart_tab4 = st.tabs([
-            "📈 Trends", "📊 Distribution", "🎯 Quality", "📋 Details"
-        ])
-        
-        with chart_tab1:
-            st.subheader("Processing Time Trends")
-            
-            # Processing time line chart
-            fig_time = go.Figure()
-            fig_time.add_trace(go.Scatter(
-                x=list(range(len(reports_df))),
-                y=reports_df['processing_time_ms'] / 1000,
-                mode='lines+markers',
-                name='Processing Time',
-                line=dict(color='#1f77b4', width=3),
-                marker=dict(size=10)
-            ))
-            
-            fig_time.update_layout(
-                title="Processing Time per Report",
-                xaxis_title="Report Number",
-                yaxis_title="Time (seconds)",
-                height=400,
-                template="plotly_dark",
-                hovermode='x unified'
+            data = {
+                "clinical_hint": clinical_hint or "No clinical context provided",
+                "modality": selected_modality,
+            }
+
+            start_time = time.time()
+            response = requests.post(
+                f"{API_BASE_URL}/v1/report",
+                files=files,
+                data=data,
+                headers=api_headers(),
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
-            
-            st.plotly_chart(fig_time, use_container_width=True)
-            
-            # Confidence over time
-            st.subheader("Confidence Trends")
-            
-            fig_conf = go.Figure()
-            fig_conf.add_trace(go.Scatter(
-                x=list(range(len(reports_df))),
-                y=reports_df['confidence'] * 100,
-                mode='lines+markers',
-                name='Confidence',
-                line=dict(color='#2ca02c', width=3),
-                marker=dict(size=10),
-                fill='tozeroy',
-                fillcolor='rgba(44, 160, 44, 0.2)'
-            ))
-            
-            fig_conf.add_trace(go.Scatter(
-                x=list(range(len(reports_df))),
-                y=reports_df['hallucination'] * 100,
-                mode='lines+markers',
-                name='Hallucination',
-                line=dict(color='#d62728', width=3),
-                marker=dict(size=10)
-            ))
-            
-            fig_conf.update_layout(
-                title="Quality Metrics Over Time",
-                xaxis_title="Report Number",
-                yaxis_title="Percentage (%)",
-                height=400,
-                template="plotly_dark",
-                hovermode='x unified'
-            )
-            
-            st.plotly_chart(fig_conf, use_container_width=True)
-        
-        with chart_tab2:
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                st.subheader("Status Distribution")
-                
-                # Status pie chart
-                status_counts = reports_df['status'].value_counts()
-                fig_status = go.Figure(data=[go.Pie(
-                    labels=status_counts.index,
-                    values=status_counts.values,
-                    hole=0.4,
-                    marker=dict(colors=['#2ca02c', '#ff7f0e'])
-                )])
-                
-                fig_status.update_layout(
-                    title="Report Status",
-                    height=400,
-                    template="plotly_dark"
+            elapsed = time.time() - start_time
+            status_slot.empty()
+
+            if response.status_code == 200:
+                report_data = response.json()
+                report_data["generated_at"] = utc_now_iso()
+                report_data["status"] = "draft"
+                report_data["elapsed_time"] = elapsed
+
+                # The API writes the report to the store as it generates it;
+                # this copy is only what is shown below.
+                st.session_state.last_report = report_data
+                study_id = (report_data.get("metadata") or {}).get("study_id")
+                st.session_state.selected_study = study_id
+
+                st.success(
+                    f"Preliminary report generated in {elapsed:.1f}s and saved "
+                    f"to the worklist as {study_id or '--'}. Open the Worklist "
+                    "tab to review, edit and finalise."
                 )
-                
-                st.plotly_chart(fig_status, use_container_width=True)
-            
-            with col2:
-                st.subheader("Modality Distribution")
-                
-                # Modality bar chart
-                modality_counts = reports_df['modality'].value_counts()
-                fig_modality = go.Figure(data=[go.Bar(
-                    x=modality_counts.index,
-                    y=modality_counts.values,
-                    marker=dict(color='#1f77b4')
-                )])
-                
-                fig_modality.update_layout(
-                    title="Reports by Modality",
-                    xaxis_title="Modality",
-                    yaxis_title="Count",
-                    height=400,
-                    template="plotly_dark"
+                st.divider()
+
+                doc_col, qa_col = st.columns([2, 1], gap="large")
+                with doc_col:
+                    render_report_document(report_data)
+                with qa_col:
+                    st.markdown("###### Automated quality check")
+                    render_qa_panel(report_data)
+
+            elif response.status_code == 401:
+                status_slot.error(
+                    "Not authorised. Set LUMINAMED_API_KEY on this app to one "
+                    "of the keys configured as API_KEYS on the API."
                 )
-                
-                st.plotly_chart(fig_modality, use_container_width=True)
-            
-            st.subheader("Confidence Distribution")
-            
-            # Histogram of confidence scores
-            fig_hist = go.Figure(data=[go.Histogram(
-                x=reports_df['confidence'] * 100,
-                nbinsx=10,
-                marker=dict(color='#2ca02c'),
-                name='Confidence'
-            )])
-            
-            fig_hist.update_layout(
-                title="Confidence Score Distribution",
-                xaxis_title="Confidence (%)",
-                yaxis_title="Number of Reports",
-                height=400,
-                template="plotly_dark"
+            elif response.status_code == 429:
+                status_slot.warning("Rate limited. Wait a moment and try again.")
+            elif response.status_code in (400, 413, 415, 422):
+                try:
+                    detail = response.json().get("detail", response.text)
+                except ValueError:
+                    detail = response.text
+                status_slot.error(detail)
+            else:
+                status_slot.error(
+                    f"Request failed ({response.status_code})."
+                )
+
+        except requests.exceptions.Timeout:
+            status_slot.error(
+                f"No response within {REQUEST_TIMEOUT_SECONDS}s. A report runs "
+                "three model calls, two of them carrying the image. The usual "
+                "causes are provider rate limiting or a very large image. Try a "
+                "smaller image, or raise API_TIMEOUT_SECONDS."
             )
-            
-            st.plotly_chart(fig_hist, use_container_width=True)
-        
-        with chart_tab3:
-            st.subheader("Quality Assurance Metrics")
-            
-            # Quality score calculation
-            quality_scores = []
-            for idx, row in reports_df.iterrows():
-                # Quality score: high confidence + low hallucination + reasonable time
-                time_score = max(0, 1 - (row['processing_time_ms'] / 30000))  # Penalize >30s
-                conf_score = row['confidence']
-                hal_penalty = 1 - row['hallucination']
-                
-                quality = (conf_score * 0.5 + hal_penalty * 0.3 + time_score * 0.2) * 100
-                quality_scores.append(quality)
-            
-            reports_df['quality_score'] = quality_scores
-            
-            # Quality gauge
-            avg_quality = reports_df['quality_score'].mean()
-            
-            fig_gauge = go.Figure(go.Indicator(
-                mode="gauge+number+delta",
-                value=avg_quality,
-                domain={'x': [0, 1], 'y': [0, 1]},
-                title={'text': "Overall Quality Score"},
-                delta={'reference': 85},
-                gauge={
-                    'axis': {'range': [None, 100]},
-                    'bar': {'color': "darkblue"},
-                    'steps': [
-                        {'range': [0, 50], 'color': "lightgray"},
-                        {'range': [50, 75], 'color': "gray"},
-                        {'range': [75, 90], 'color': "lightgreen"},
-                        {'range': [90, 100], 'color': "green"}
-                    ],
-                    'threshold': {
-                        'line': {'color': "red", 'width': 4},
-                        'thickness': 0.75,
-                        'value': 85
-                    }
-                }
-            ))
-            
-            fig_gauge.update_layout(
-                height=400,
-                template="plotly_dark"
+        except requests.exceptions.ConnectionError:
+            status_slot.error(f"Could not reach the API at {API_BASE_URL}.")
+        except Exception as e:  # noqa: BLE001 - surfaced to the operator
+            status_slot.error(f"Unexpected error: {e}")
+
+
+# --------------------------------------------------------------------------
+# Worklist
+# --------------------------------------------------------------------------
+
+with tab_worklist:
+    if not worklist_ok:
+        st.error(worklist_error)
+        st.caption(
+            "Generation may still work; only the stored worklist is "
+            "unreachable."
+        )
+    elif not summaries:
+        st.markdown(
+            '<div class="lm-empty">The worklist is empty.<br>'
+            "Generate a study to add one.</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        table = pd.DataFrame([
+            {
+                "#": i + 1,
+                "Study ID": s.get("study_id", "--"),
+                "Modality": MODALITY_LABELS.get(
+                    s.get("modality"), s.get("modality", "--")
+                ),
+                "Findings": s.get("finding_count", 0),
+                "Verified": "Yes" if s.get("is_verified") else "No",
+                "Edited": "Yes" if s.get("edited_from_ai_draft") else "No",
+                "Status": STATUS_META.get(
+                    "approved" if s.get("status") == "finalised" else "draft",
+                    STATUS_META["draft"],
+                )[0],
+                "Signed by": s.get("approved_by") or "--",
+                "Generated": fmt_timestamp(s.get("created_at")),
+            }
+            for i, s in enumerate(summaries)
+        ])
+        st.dataframe(table, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        study_ids = [s.get("study_id") for s in summaries]
+        labels = {
+            s.get("study_id"): (
+                f"{s.get('study_id', '--')} · "
+                f"{STATUS_META.get('approved' if s.get('status') == 'finalised' else 'draft', STATUS_META['draft'])[0]}"
             )
-            
-            st.plotly_chart(fig_gauge, use_container_width=True)
-            
-            # Quality breakdown
-            col1, col2, col3 = st.columns(3)
-            
-            with col1:
-                excellent = sum(1 for q in quality_scores if q >= 90)
-                st.metric("Excellent (≥90%)", excellent, f"{excellent/len(quality_scores)*100:.0f}%")
-            
-            with col2:
-                good = sum(1 for q in quality_scores if 75 <= q < 90)
-                st.metric("Good (75-90%)", good, f"{good/len(quality_scores)*100:.0f}%")
-            
-            with col3:
-                needs_review = sum(1 for q in quality_scores if q < 75)
-                st.metric("Needs Review (<75%)", needs_review, f"{needs_review/len(quality_scores)*100:.0f}%")
-        
-        with chart_tab4:
-            st.subheader("Detailed Report Table")
-            
-            # Enhanced report table
-            display_df = reports_df.copy()
-            display_df['processing_time_s'] = (display_df['processing_time_ms'] / 1000).round(1)
-            display_df['confidence_%'] = (display_df['confidence'] * 100).round(1)
-            display_df['hallucination_%'] = (display_df['hallucination'] * 100).round(1)
-            display_df['quality_%'] = display_df['quality_score'].round(1)
-            
-            st.dataframe(
-                display_df[[
-                    'study_id', 'modality', 'status', 
-                    'processing_time_s', 'confidence_%', 
-                    'hallucination_%', 'quality_%'
-                ]],
-                use_container_width=True,
-                height=400
-            )
-            
-            # Export option
-            if st.button("📥 Export Data as CSV"):
-                csv = reports_df.to_csv(index=False)
+            for s in summaries
+        }
+
+        # Keeps the open study selected across the rerun that follows a save.
+        default_index = 0
+        if st.session_state.selected_study in study_ids:
+            default_index = study_ids.index(st.session_state.selected_study)
+
+        selected_id = st.selectbox(
+            "Open study",
+            study_ids,
+            index=default_index,
+            format_func=lambda sid: labels.get(sid, str(sid)),
+        )
+        st.session_state.selected_study = selected_id
+
+        detail_ok, detail = fetch_report(selected_id)
+
+        if not detail_ok:
+            st.error(str(detail))
+        else:
+            report = stored_to_report(detail)
+            is_final = report.get("status") == "approved"
+            radiologist = st.session_state.radiologist_name.strip()
+
+            doc_col, side_col = st.columns([2, 1], gap="large")
+
+            with doc_col:
+                render_report_document(report)
+
+            with side_col:
+                st.markdown("###### Automated quality check")
+                render_qa_panel(report)
+
+                st.markdown("")
                 st.download_button(
-                    label="Download CSV",
-                    data=csv,
-                    file_name="luminamed_reports.csv",
-                    mime="text/csv"
+                    "Download report (text)",
+                    data=report_to_text(report),
+                    file_name=f"{selected_id}.txt",
+                    mime="text/plain",
+                    use_container_width=True,
+                )
+                st.download_button(
+                    "Download report (JSON)",
+                    data=json.dumps(report, indent=2),
+                    file_name=f"{selected_id}.json",
+                    mime="application/json",
+                    use_container_width=True,
                 )
 
+            st.divider()
 
+            if is_final:
+                st.markdown(
+                    f'<div class="lm-attest"><b>Finalised.</b><br>'
+                    f'Reviewed and approved by {report.get("approved_by", "--")} '
+                    f'on {fmt_timestamp(report.get("approved_at"))}.<br>'
+                    f'This report is now read-only.</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown("###### Edit report")
+
+                findings = report.get("findings") or []
+                findings_df = pd.DataFrame([
+                    {
+                        "Severity": str(f.get("severity", "unknown")).lower(),
+                        "Location": f.get("location") or "",
+                        "Finding": f.get("text", ""),
+                        "Confidence": float(f.get("confidence") or 0.0),
+                    }
+                    for f in findings
+                ]) if findings else pd.DataFrame(
+                    columns=["Severity", "Location", "Finding", "Confidence"]
+                )
+
+                # A data editor rather than a single text box: the previous
+                # version bound only findings[0], so any additional finding was
+                # invisible here and silently dropped when the report was saved.
+                edited_df = st.data_editor(
+                    findings_df,
+                    num_rows="dynamic",
+                    use_container_width=True,
+                    key=f"findings_editor_{selected_id}",
+                    column_config={
+                        "Severity": st.column_config.SelectboxColumn(
+                            "Severity", options=list(SEVERITY_META), width="small"
+                        ),
+                        "Location": st.column_config.TextColumn(
+                            "Location", width="medium"
+                        ),
+                        "Finding": st.column_config.TextColumn(
+                            "Finding", width="large"
+                        ),
+                        "Confidence": st.column_config.NumberColumn(
+                            "Conf.", min_value=0.0, max_value=1.0,
+                            step=0.01, format="%.2f", width="small",
+                        ),
+                    },
+                )
+
+                edited_impression = st.text_area(
+                    "Impression",
+                    value=report.get("impression", ""),
+                    height=130,
+                    key=f"impression_{selected_id}",
+                )
+
+                edited_findings = [
+                    {
+                        "text": _clean_text(row["Finding"]),
+                        "location": _clean_text(row["Location"]) or None,
+                        "severity": (
+                            str(row["Severity"]).lower()
+                            if str(row["Severity"]).lower() in SEVERITY_META
+                            else "unknown"
+                        ),
+                        # Rows added in the editor arrive with NaN, which is not
+                        # valid JSON and would be rejected by the API.
+                        "confidence": _clean_confidence(row["Confidence"]),
+                        "supported_by_image": False,  # edited by a human
+                    }
+                    for _, row in edited_df.iterrows()
+                    if _clean_text(row["Finding"])
+                ]
+
+                action_save, action_final = st.columns([1, 1])
+
+                # Every write is attributed. Without a name there is nothing to
+                # record in the audit trail, so both actions are held back.
+                if action_save.button(
+                    "Save changes",
+                    use_container_width=True,
+                    disabled=not radiologist,
+                    key=f"save_{selected_id}",
+                ):
+                    ok, result = save_report(
+                        selected_id, radiologist, edited_findings,
+                        edited_impression,
+                    )
+                    if ok:
+                        st.success("Saved to the worklist.")
+                        st.rerun()
+                    else:
+                        st.error(str(result))
+
+                if action_final.button(
+                    "Finalise report",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not radiologist,
+                    key=f"final_{selected_id}",
+                ):
+                    # Saved first: finalising locks the report, so an unsaved
+                    # edit left in the boxes would be lost silently.
+                    ok, result = save_report(
+                        selected_id, radiologist, edited_findings,
+                        edited_impression,
+                    )
+                    if ok:
+                        ok, result = finalise_report(selected_id, radiologist)
+                    if ok:
+                        st.success(f"Finalised by {radiologist}.")
+                        st.rerun()
+                    else:
+                        st.error(str(result))
+
+                if not radiologist:
+                    st.caption(
+                        ":orange[Enter your name in the sidebar to edit or "
+                        "finalise a report.]"
+                    )
+                else:
+                    st.caption(
+                        f"Edits are recorded against **{radiologist}**. "
+                        "Finalising signs the report and makes it read-only; "
+                        "the model's original draft is kept alongside it."
+                    )
+
+            if report.get("edited_from_ai_draft"):
+                with st.expander("Model's original draft"):
+                    draft = report.get("ai_draft") or {}
+                    st.markdown("**Impression as generated**")
+                    st.markdown(
+                        _body_or_none(draft.get("impression"), "Not recorded."),
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown("**Findings as generated**")
+                    st.markdown(
+                        render_findings(draft.get("findings")),
+                        unsafe_allow_html=True,
+                    )
+
+            with st.expander("Audit trail"):
+                audit_ok, events = fetch_audit(selected_id)
+                if not audit_ok:
+                    st.caption(str(events))
+                else:
+                    st.dataframe(
+                        pd.DataFrame([
+                            {
+                                "When": fmt_timestamp(e.get("created_at")),
+                                "Event": str(e.get("event_type", "")).title(),
+                                "By": e.get("actor") or "System",
+                                "Detail": audit_detail(e.get("detail")),
+                            }
+                            for e in events
+                        ]),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+
+# --------------------------------------------------------------------------
+# Quality
+# --------------------------------------------------------------------------
+
+with tab_quality:
+    if not worklist_ok:
+        st.error(worklist_error)
+    elif not summaries:
+        st.markdown(
+            '<div class="lm-empty">No data yet. Generate a study to see '
+            "quality metrics.</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        # Counted from what each stored report actually carries. An earlier
+        # version substituted 0.92 / 0.08 whenever a report had no verification
+        # block, which charted constants as if they were measurements.
+        verified = unverified = not_run = 0
+        confidences = []
+        for s in summaries:
+            if s.get("is_verified") is None:
+                not_run += 1
+            elif s.get("is_verified"):
+                verified += 1
+            else:
+                unverified += 1
+            confidence = s.get("verification_confidence")
+            if isinstance(confidence, (int, float)):
+                confidences.append(confidence)
+
+        total = len(summaries)
+        finalised = sum(1 for s in summaries if s.get("status") == "finalised")
+        edited = sum(1 for s in summaries if s.get("edited_from_ai_draft"))
+        times = [s.get("processing_time_ms", 0) / 1000 for s in summaries]
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Studies", total)
+        c2.metric("Finalised", f"{finalised}/{total}")
+        c3.metric("Passed image check", f"{verified}/{total}")
+        # The oversight figure that matters: how often a reader changed what
+        # the model wrote before putting their name on it.
+        c4.metric("Edited before signing", f"{edited}/{total}")
+
+        st.divider()
+
+        # Counts are rendered as ordered rows rather than bar charts: the
+        # built-in charts sort categories alphabetically, which put severity in
+        # the order Moderate, Normal, Severe. Severity has to read in clinical
+        # order to be scannable.
+        col_left, col_right = st.columns(2, gap="large")
+
+        with col_left:
+            st.markdown("###### Quality check outcome")
+            outcomes = [
+                ("Passed image-support check", verified, "#3FB97F"),
+                ("Not verified", unverified, "#E0B341"),
+                ("Check not run", not_run, "#8B97A8"),
+            ]
+            st.markdown(
+                '<div class="lm-qa">' + "".join(
+                    f'<div class="lm-qa-row"><span>{chip(label, colour)}</span>'
+                    f'<span class="lm-qa-v">{count}</span></div>'
+                    for label, count, colour in outcomes
+                ) + "</div>",
+                unsafe_allow_html=True,
+            )
+            median_time = pd.Series(times).median() if times else None
+            median_label = f"{median_time:.1f}s" if median_time is not None else "--"
+            st.caption(f"Median generation time · {median_label}")
+
+        with col_right:
+            st.markdown("###### Findings by severity")
+            totals: dict = {}
+            for s in summaries:
+                for key, count in (s.get("severity_counts") or {}).items():
+                    totals[key] = totals.get(key, 0) + int(count)
+            rows = [
+                (SEVERITY_META[key][0], totals[key], SEVERITY_META[key][1])
+                for key in SEVERITY_META if totals.get(key)
+            ]
+            if rows:
+                st.markdown(
+                    '<div class="lm-qa">' + "".join(
+                        f'<div class="lm-qa-row"><span>{chip(label, colour)}</span>'
+                        f'<span class="lm-qa-v">{count}</span></div>'
+                        for label, count, colour in rows
+                    ) + "</div>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="lm-empty">No findings recorded.</div>',
+                    unsafe_allow_html=True,
+                )
+
+        st.divider()
+        st.markdown("###### Study detail")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Study ID": s.get("study_id", "--"),
+                    "Modality": s.get("modality", "--"),
+                    "Findings": s.get("finding_count", 0),
+                    "Verified": (
+                        "--" if s.get("is_verified") is None
+                        else ("Yes" if s.get("is_verified") else "No")
+                    ),
+                    "Confidence": (
+                        f"{s['verification_confidence']:.0%}"
+                        if isinstance(s.get("verification_confidence"), (int, float))
+                        else "--"
+                    ),
+                    "Time (s)": round(s.get("processing_time_ms", 0) / 1000, 1),
+                    "Edited": "Yes" if s.get("edited_from_ai_draft") else "No",
+                    "Status": STATUS_META.get(
+                        "approved" if s.get("status") == "finalised" else "draft",
+                        STATUS_META["draft"],
+                    )[0],
+                }
+                for s in summaries
+            ]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        if confidences:
+            st.caption(
+                "Confidence is the model's own estimate of its verification, "
+                "not accuracy measured against a reference standard. These "
+                "figures describe the stored worklist only and are not a "
+                "benchmark."
+            )

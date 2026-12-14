@@ -9,8 +9,6 @@ export default function PatientPortal() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || "https://luminamed-ai-production.up.railway.app";
-
   const handleExplain = async () => {
     if (!reportText.trim()) {
       setError("Please paste your radiology report first");
@@ -22,7 +20,8 @@ export default function PatientPortal() {
     setExplanation(null);
 
     try {
-      const response = await fetch(`${API_URL}/v1/explain`, {
+      // Routed through this app's own server so the API key stays server-side.
+      const response = await fetch("/api/explain", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -36,9 +35,10 @@ export default function PatientPortal() {
       if (response.ok) {
         const data = await response.json();
         setExplanation(data);
+      } else if (response.status === 429) {
+        setError("Too many requests right now. Please wait a moment and try again.");
       } else {
-        const errorText = await response.text();
-        setError(`Unable to generate explanation: ${errorText}`);
+        setError("Unable to generate an explanation right now. Please try again later.");
       }
     } catch (err) {
       setError("Could not connect to the API. Please try again later.");
@@ -198,97 +198,53 @@ export default function PatientPortal() {
                     </svg>
                     Key Takeaway
                   </h3>
-                  <p className="text-blue-900 leading-relaxed text-base">
-                    {explanation.summary || 
-                      "The report indicates normal results with no acute medical findings or immediate concerns, specifically noting that the lungs appear clear."}
+                  {/* Only ever render what the API actually returned. Never
+                      substitute placeholder clinical text: a hardcoded fallback
+                      here tells a patient their scan is clear regardless of
+                      what their report says. */}
+                  <p className="text-blue-900 leading-relaxed text-base whitespace-pre-line">
+                    {explanation.summary}
                   </p>
                 </div>
 
                 {/* Detailed Explanation */}
-                <div>
-                  <h3 className="text-xl font-bold text-gray-900 mb-4">Detailed Explanation</h3>
-                  <div className="prose prose-blue max-w-none">
-                    <p className="text-gray-700 leading-relaxed mb-4">
-                      {explanation.plain_language || 
-                        "This is a great report! It tells us that the pictures taken (like an X-ray or CT scan) showed nothing seriously wrong."}
-                    </p>
-                    
-                    <p className="text-gray-700 leading-relaxed mb-4">
-                      Here is a simple breakdown of what the report means for you.
-                    </p>
-
-                    <hr className="my-6 border-gray-200" />
-
-                    <h4 className="text-lg font-semibold text-gray-900 mb-3">
-                      ## Explanation of Your Radiology Report
-                    </h4>
-
-                    <h5 className="text-base font-semibold text-gray-900 mt-6 mb-2">
-                      ### 1. What the Report Means in Plain Language
-                    </h5>
-                    <p className="text-gray-700 leading-relaxed">
-                      {explanation.plain_explanation || 
-                        `This report is very positive. It means the doctor who looked at your images (called a radiologist) did not find any signs of a new, serious problem.
-                        
-Think of it like a safety check: everything passed the inspection.`}
-                    </p>
-
-                    <h5 className="text-base font-semibold text-gray-900 mt-6 mb-2">
-                      ### 2. Defining the Medical Terms
-                    </h5>
-
-                    {/* Medical Terms Glossary */}
-                    <div className="mt-6 p-6 bg-gray-50 rounded-xl border border-gray-200">
-                      <h4 className="text-lg font-bold text-gray-900 mb-4">Medical Terms Glossary</h4>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Consolidation:</h5>
-                          <p className="text-sm text-gray-600">An area where lung tissue is filled with fluid</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Infiltrate:</h5>
-                          <p className="text-sm text-gray-600">Abnormal substance in the lung tissue</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Pleural Effusion:</h5>
-                          <p className="text-sm text-gray-600">Fluid around the lung</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Cardiomegaly:</h5>
-                          <p className="text-sm text-gray-600">Enlarged heart</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Atelectasis:</h5>
-                          <p className="text-sm text-gray-600">Collapsed or partially collapsed lung</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Opacity:</h5>
-                          <p className="text-sm text-gray-600">Area that appears white/cloudy on X-ray</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Pneumothorax:</h5>
-                          <p className="text-sm text-gray-600">Air in the chest cavity outside the lung</p>
-                        </div>
-                        <div className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
-                          <h5 className="font-bold text-gray-900 mb-1">Nodule:</h5>
-                          <p className="text-sm text-gray-600">Small round spot on imaging</p>
-                        </div>
-                      </div>
+                {explanation.plain_language && (
+                  <div>
+                    <h3 className="text-xl font-bold text-gray-900 mb-4">What This Means</h3>
+                    <div className="prose prose-blue max-w-none">
+                      <p className="text-gray-700 leading-relaxed whitespace-pre-line">
+                        {explanation.plain_language}
+                      </p>
                     </div>
-
-                    <h5 className="text-base font-semibold text-gray-900 mt-8 mb-2">
-                      ### 3. Next Steps
-                    </h5>
-                    <p className="text-gray-700 leading-relaxed">
-                      {explanation.next_steps || 
-                        `Because the images were described as "technically limited" (meaning the quality wasn't great), your doctor might recommend:
-                        
-- Getting another set of images with better positioning or technique.
-- Following up if your symptoms continue, to make sure nothing was missed.
-
-The good news? There are no immediate red flags or concerning findings on this particular test.`}
-                    </p>
                   </div>
+                )}
+
+                {/* Medical Terms Glossary, built from the terms the API returned */}
+                {explanation.key_terms && Object.keys(explanation.key_terms).length > 0 && (
+                  <div className="p-6 bg-gray-50 rounded-xl border border-gray-200">
+                    <h4 className="text-lg font-bold text-gray-900 mb-4">Medical Terms Glossary</h4>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {Object.entries(explanation.key_terms).map(([term, definition]) => (
+                        <div key={term} className="p-4 bg-white rounded-lg shadow-sm border border-gray-100">
+                          <h5 className="font-bold text-gray-900 mb-1 capitalize">{term}:</h5>
+                          <p className="text-sm text-gray-600">{String(definition)}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Framing. This tool explains a report a clinician has already
+                    written; it does not read images and does not diagnose. */}
+                <div className="p-5 bg-amber-50 border border-amber-200 rounded-xl">
+                  <h4 className="font-bold text-amber-900 mb-2">Before your appointment</h4>
+                  <p className="text-sm text-amber-900 leading-relaxed">
+                    This is a plain-language explanation of the report your radiologist
+                    wrote. It is not a diagnosis and it does not replace your doctor.
+                    Bring your questions to your appointment, and if your symptoms are
+                    getting worse or you feel unwell, contact your care team or local
+                    emergency service now.
+                  </p>
                 </div>
               </div>
             )}

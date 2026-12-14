@@ -113,12 +113,23 @@ def load_sample_knowledge():
     total = store.count()
     print(f"\n✅ Knowledge base ready! Total documents: {total}")
     
-    # Test search
+    # Test search, using the same threshold and modality scoping the findings
+    # agent uses, so this reflects what a real study would actually retrieve.
     print("\n🔍 Testing search...")
-    results = store.search("patient with cough", limit=2, score_threshold=0.0)
+    results = store.search(
+        "54F, persistent cough and fever for 3 weeks. Rule out pneumonia.",
+        limit=2,
+        modality="xray",
+    )
     print(f"Found {len(results)} relevant documents:")
     for r in results:
         print(f"  - {r['topic']} (score: {r['score']:.2f})")
+
+    print(
+        "\nNote: every passage above is chest radiography. A CT, MR or "
+        "ultrasound study retrieves nothing until passages for that modality "
+        "are loaded."
+    )
 
 
 if __name__ == "__main__":

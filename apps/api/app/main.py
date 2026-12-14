@@ -1,10 +1,15 @@
 """LuminaMed AI - FastAPI Application."""
 import time
 import base64
+import hmac
+import io
+import threading
+from collections import defaultdict
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi import FastAPI, UploadFile, File, HTTPException, Form, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from fastapi.security import APIKeyHeader
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 import structlog
 
@@ -14,6 +19,8 @@ from packages.types import (
     Modality, AnatomicalRegion, VerificationResult
 )
 from services.inference.agent_graph import get_report_graph
+from services.storage import create_report, init_db, session_scope
+from apps.api.app.routers import reports as reports_router
 from pydantic import BaseModel
 
 class ExplainRequest(BaseModel):
@@ -46,15 +53,158 @@ REQUESTS = Counter('luminamed_requests_total', 'Total requests', ['endpoint', 'm
 LATENCY = Histogram('luminamed_request_latency_seconds', 'Request latency', ['endpoint'])
 ERRORS = Counter('luminamed_errors_total', 'Total errors', ['endpoint', 'error_type'])
 
+# --- Authentication -------------------------------------------------------
+
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+async def require_api_key(api_key: str = Depends(_api_key_header)) -> None:
+    """Reject requests without a valid X-API-Key header.
+
+    Every endpoint that reaches the model provider is gated. Without this the
+    API is an open proxy to a metered account.
+    """
+    if not settings.require_auth:
+        return
+
+    valid_keys = settings.api_keys_list
+    if not valid_keys:
+        log.error("Auth required but no API keys configured; refusing request")
+        raise HTTPException(
+            status_code=503,
+            detail="Server authentication is not configured.",
+        )
+
+    if not api_key or not any(hmac.compare_digest(api_key, k) for k in valid_keys):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+# --- Rate limiting --------------------------------------------------------
+
+_rate_lock = threading.Lock()
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+
+
+async def rate_limit(request: Request) -> None:
+    """Fixed-window per-IP rate limit.
+
+    In-process only, which is sufficient for a single instance. Move to Redis
+    before running more than one replica.
+    """
+    limit = settings.rate_limit_requests
+    window = settings.rate_limit_window_seconds
+    if limit <= 0:
+        return
+
+    client = request.headers.get("x-forwarded-for", "")
+    client = client.split(",")[0].strip() if client else (
+        request.client.host if request.client else "unknown"
+    )
+
+    now = time.monotonic()
+    with _rate_lock:
+        hits = [t for t in _rate_buckets[client] if now - t < window]
+        if len(hits) >= limit:
+            hits.append(now)  # keep the window accurate under sustained load
+            _rate_buckets[client] = hits
+            retry_after = int(window - (now - hits[0])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        hits.append(now)
+        _rate_buckets[client] = hits
+
+
+PROTECTED = [Depends(require_api_key), Depends(rate_limit)]
+
+
+# --- Uploads --------------------------------------------------------------
+
+async def _read_upload_within_limit(upload: UploadFile) -> bytes:
+    """Read an upload, aborting as soon as it exceeds the configured limit.
+
+    Reads in chunks so an oversized body is rejected without first being loaded
+    into memory in full.
+    """
+    limit = settings.max_upload_bytes
+    chunks: list[bytes] = []
+    total = 0
+
+    while chunk := await upload.read(1024 * 1024):
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large: exceeds {limit} bytes.",
+            )
+        chunks.append(chunk)
+
+    if total == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    return b"".join(chunks)
+
+
+def _prepare_image_base64(image_bytes: bytes) -> str:
+    """Downscale an image if needed, then base64-encode it for the model.
+
+    Latency and token cost scale with resolution, and a request makes two
+    image-carrying calls. Beyond roughly 1500px on the long edge neither adds
+    diagnostic information, so oversized uploads -- phone screenshots and
+    full-resolution radiographs alike -- are reduced first.
+
+    Any failure here is non-fatal: the original bytes are sent instead.
+    """
+    limit = settings.max_image_dimension
+    if limit <= 0:
+        return base64.b64encode(image_bytes).decode('utf-8')
+
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            if max(image.size) <= limit:
+                return base64.b64encode(image_bytes).decode('utf-8')
+
+            resized = image.copy()
+            resized.thumbnail((limit, limit), Image.LANCZOS)
+            if resized.mode not in ("RGB", "L"):
+                resized = resized.convert("RGB")
+
+            buffer = io.BytesIO()
+            resized.save(buffer, format="PNG")
+
+            log.info(
+                "Downscaled image before inference",
+                original=f"{image.size[0]}x{image.size[1]}",
+                resized=f"{resized.size[0]}x{resized.size[1]}",
+            )
+            return base64.b64encode(buffer.getvalue()).decode('utf-8')
+    except Exception as e:
+        log.warning("Image downscale failed; sending original", error=str(e))
+        return base64.b64encode(image_bytes).decode('utf-8')
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events."""
     log.info("Starting LuminaMed AI", version=settings.app_version)
-    
+
+    # Report store. Without this the worklist exists only in a browser session
+    # and an attestation is lost the moment the tab closes.
+    try:
+        init_db()
+        log.info("Report store ready")
+    except Exception as e:
+        # A missing store must not take the whole API down; generation still
+        # works, persistence does not.
+        log.error("Report store unavailable", error=str(e))
+
     # Initialize services
     _ = get_report_graph()  # Warm up graph compilation
-    
+
     log.info("LuminaMed AI ready")
     yield
     
@@ -68,14 +218,19 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS
+# CORS. Credentials are off: the API authenticates with an X-API-Key header,
+# not cookies, and "*" with allow_credentials=True is rejected by browsers.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # TODO: Restrict in production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_allow_origins_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+# Worklist. Registered explicitly -- an unregistered router serves nothing, and
+# a client coded against one will silently get nothing back.
+app.include_router(reports_router.router, dependencies=PROTECTED)
 
 
 @app.get("/")
@@ -107,7 +262,7 @@ async def metrics():
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
-@app.post("/v1/report", response_model=RadiologyReport)
+@app.post("/v1/report", response_model=RadiologyReport, dependencies=PROTECTED)
 async def generate_report(
     image: UploadFile = File(..., description="Medical image (PNG/JPEG/DICOM)"),
     clinical_hint: str = Form("", description="Optional clinical context"),
@@ -116,25 +271,29 @@ async def generate_report(
     """Generate radiology report using multi-agent system."""
     start_time = time.perf_counter()
     REQUESTS.labels(endpoint="/v1/report", method="POST").inc()
-    
+
+    # Validated outside the try block so client errors are not swallowed by the
+    # catch-all below and re-raised as 500s.
+    if image.content_type not in settings.allowed_content_types_list:
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported content type: {image.content_type}"
+        )
+
     try:
-        # Validate content type
-        if image.content_type not in settings.allowed_content_types_list:
-            raise HTTPException(
-                status_code=415,
-                detail=f"Unsupported content type: {image.content_type}"
-            )
-        
-        # Read and validate size
-        image_data = await image.read()
-        if len(image_data) > settings.max_upload_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File too large: {len(image_data)} bytes"
-            )
-        
+        parsed_modality = Modality(modality)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported modality: {modality}. "
+                   f"Expected one of: {', '.join(m.value for m in Modality)}"
+        )
+
+    image_data = await _read_upload_within_limit(image)
+
+    try:
         # Encode for multimodal
-        image_base64 = base64.b64encode(image_data).decode('utf-8')
+        image_base64 = _prepare_image_base64(image_data)
         
         # Generate unique study ID
         study_id = f"study_{int(time.time() * 1000)}"
@@ -166,24 +325,26 @@ async def generate_report(
                 location=f.get('location'),
                 severity=f.get('severity'),
                 confidence=f['confidence'],
-                supported_by_image=True
+                supported_by_image=f.get('supported_by_image', False)
             )
             for f in result['findings']
         ]
-        
+
         verification = (
-            VerificationResult(**result['verification']) 
-            if result.get('verification') 
+            VerificationResult(**result['verification'])
+            if result.get('verification')
             else None
         )
-        
+
         metadata = ReportMetadata(
             study_id=study_id,
-            modality=Modality(modality),
-            anatomical_region=AnatomicalRegion.CHEST,
+            modality=parsed_modality,
+            # Not inferred yet. Was hardcoded to CHEST, which mislabelled every
+            # non-chest study.
+            anatomical_region=AnatomicalRegion.UNKNOWN,
             model_version=settings.model_name,
             processing_time_ms=processing_time_ms,
-            tokens_used=2000,
+            tokens_used=0,  # Not tracked yet; was hardcoded to 2000.
             verification_status=verification
         )
         
@@ -198,7 +359,19 @@ async def generate_report(
         )
         
         LATENCY.labels(endpoint="/v1/report").observe(processing_time_ms / 1000)
-        
+
+        # Persist the draft so it reaches the worklist. A storage failure must
+        # not lose a report the caller has already paid for, so it is logged and
+        # the report is still returned -- it simply will not appear in the
+        # worklist, which the caller can see.
+        try:
+            with session_scope() as session:
+                create_report(session, report.model_dump(mode="json"))
+        except Exception as e:
+            ERRORS.labels(endpoint="/v1/report", error_type="PersistenceError").inc()
+            log.error("Report generated but not persisted",
+                      study_id=study_id, error=str(e))
+
         log.info(
             "Report generated successfully",
             study_id=study_id,
@@ -207,12 +380,18 @@ async def generate_report(
         )
         
         return report
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         ERRORS.labels(endpoint="/v1/report", error_type=type(e).__name__).inc()
         log.error("Report generation failed", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Report generation failed: {str(e)}")
-@app.post("/v1/explain", response_model=ExplainResponse)
+        # Detail is deliberately generic: exception text can carry file paths,
+        # provider errors and prompt fragments.
+        raise HTTPException(status_code=500, detail="Report generation failed.")
+
+
+@app.post("/v1/explain", response_model=ExplainResponse, dependencies=PROTECTED)
 async def explain_report(request: ExplainRequest):
     """Explain radiology report in plain language."""
     REQUESTS.labels(endpoint="/v1/explain", method="POST").inc()
@@ -228,14 +407,24 @@ async def explain_report(request: ExplainRequest):
             google_api_key=settings.google_api_key
         )
         
-        # Reading level prompts
+        # Reading level prompts. The web client sends basic/intermediate/advanced
+        # while the API was written for grade6/grade8/grade12, so every request
+        # silently fell through to the default and the selector did nothing.
+        # Both vocabularies are accepted.
         level_prompts = {
             "grade6": "Explain like I'm 12 years old. Use very simple words. No medical jargon.",
             "grade8": "Explain in simple terms that a middle school student can understand. Define medical terms clearly.",
             "grade12": "Explain clearly but you can use some medical terminology with definitions."
         }
+        level_aliases = {
+            "basic": "grade6",
+            "intermediate": "grade8",
+            "advanced": "grade12",
+        }
+        requested_level = request.reading_level.strip().lower()
+        resolved_level = level_aliases.get(requested_level, requested_level)
         
-        prompt = f"""{level_prompts.get(request.reading_level, level_prompts['grade8'])}
+        prompt = f"""{level_prompts.get(resolved_level, level_prompts['grade8'])}
 
 Original Radiology Report:
 {request.report_text}
@@ -280,34 +469,62 @@ Be clear, compassionate, and accurate. Don't add medical advice beyond what's in
             summary=summary_response.content
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         ERRORS.labels(endpoint="/v1/explain", error_type=type(e).__name__).inc()
         log.error("Explanation failed", error=str(e))
-        raise HTTPException(status_code=500, detail=f"Explanation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Explanation failed.")
 
-@app.post("/v1/analyze-dicom")
+@app.post("/v1/analyze-dicom", dependencies=PROTECTED)
 async def analyze_dicom(
     dicom_file: UploadFile = File(..., description="DICOM file"),
     clinical_hint: str = Form("", description="Clinical context"),
+    window: str = Form(
+        "",
+        description="Display window: a preset name (lung, mediastinum, bone, "
+                    "brain, abdomen, liver, soft_tissue, angio), or blank to "
+                    "use the window recorded in the file."
+    ),
 ):
-    """Analyze DICOM file and return findings with bounding boxes."""
+    """Analyze a DICOM study and return findings."""
     start_time = time.perf_counter()
     REQUESTS.labels(endpoint="/v1/analyze-dicom", method="POST").inc()
-    
+
+    from services.dicom.dicom_utils import (
+        DicomDecodeError, dicom_to_png, normalise_modality, validate_window_name
+    )
+
+    # This endpoint previously accepted any file of any size, unlike /v1/report.
+    if dicom_file.content_type not in settings.allowed_content_types_list:
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported content type: {dicom_file.content_type}"
+        )
+
+    # Checked before the upload is read so a bad parameter is not masked by a
+    # later decode failure.
     try:
-        from services.dicom.dicom_utils import dicom_to_png, extract_dicom_metadata
-        
-        # Read DICOM
-        dicom_bytes = await dicom_file.read()
-        
-        log.info("Processing DICOM file", filename=dicom_file.filename)
-        
-        # Extract metadata
-        metadata = extract_dicom_metadata(dicom_bytes)
-        
-        # Convert to PNG for AI processing
-        png_bytes, _ = dicom_to_png(dicom_bytes)
-        image_base64 = base64.b64encode(png_bytes).decode('utf-8')
+        validate_window_name(window)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    dicom_bytes = await _read_upload_within_limit(dicom_file)
+
+    # Filename can itself carry patient identifiers, so it is not logged.
+    log.info("Processing DICOM file", size_bytes=len(dicom_bytes))
+
+    # Render and read metadata in one parse. Decode failures are surfaced to the
+    # caller rather than being replaced with a blank placeholder image.
+    try:
+        png_bytes, metadata = dicom_to_png(dicom_bytes, window=window or None)
+    except DicomDecodeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    try:
+        image_base64 = _prepare_image_base64(png_bytes)
         
         # Generate report using existing agent system
         study_id = f"dicom_{int(time.time() * 1000)}"
@@ -318,7 +535,7 @@ async def analyze_dicom(
             "study_id": study_id,
             "image_base64": image_base64,
             "clinical_hint": clinical_hint or "DICOM image analysis",
-            "modality": metadata.get('modality', 'xray').lower(),
+            "modality": normalise_modality(metadata.get('modality')),
             "findings": [],
             "impression": "",
             "codes": {},
@@ -327,43 +544,43 @@ async def analyze_dicom(
         
         result = graph.invoke(initial_state)
         
-        # Generate mock bounding boxes for findings
-        findings_with_boxes = []
-        for idx, finding in enumerate(result['findings']):
-            bbox = {
-                "x": 10 + (idx * 15),
-                "y": 10 + (idx * 10),
-                "width": 20,
-                "height": 15,
-                "color": "#FF0000" if finding.get('severity') != 'normal' else "#00FF00"
-            }
-            
-            findings_with_boxes.append({
+        # No bounding boxes. These were previously generated as a fixed diagonal
+        # staircase unrelated to the image, and the severity colour was derived
+        # from a hardcoded "normal", so every box rendered green. Localisation
+        # has to come from a real detection model before it can be drawn on a
+        # medical image.
+        findings_out = [
+            {
                 "text": finding['text'],
                 "confidence": finding['confidence'],
-                "severity": finding.get('severity', 'normal'),
-                "bbox": bbox
-            })
-        
+                "severity": finding.get('severity', 'unknown'),
+                "bbox": None,
+            }
+            for finding in result['findings']
+        ]
+
         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
-        
+
         log.info("DICOM analysis complete", study_id=study_id, time_ms=processing_time_ms)
-        
+
         return {
             "study_id": study_id,
             "metadata": metadata,
-            "findings": findings_with_boxes,
+            "findings": findings_out,
             "impression": result['impression'],
+            "verification": result.get('verification'),
             "image_base64": image_base64,
-            "image_width": metadata['image_width'],
-            "image_height": metadata['image_height'],
+            "image_width": metadata.get('image_width'),
+            "image_height": metadata.get('image_height'),
             "processing_time_ms": processing_time_ms
         }
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         ERRORS.labels(endpoint="/v1/analyze-dicom", error_type=type(e).__name__).inc()
         log.error("DICOM analysis failed", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"DICOM analysis failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="DICOM analysis failed.")
 
 if __name__ == "__main__":
     import uvicorn

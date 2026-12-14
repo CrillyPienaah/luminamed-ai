@@ -1,0 +1,21 @@
+# Radiologist Portal theme.
+#
+# Dark by default: reading rooms are kept dim and PACS workstations are dark,
+# so a light UI beside a study is both unusual and fatiguing.
+
+[theme]
+base = "dark"
+primaryColor = "#4C8DFF"
+backgroundColor = "#0F1419"
+secondaryBackgroundColor = "#171E26"
+textColor = "#E4E9F0"
+font = "sans serif"
+
+[server]
+headless = true
+# Matches the API's max_upload_bytes (50 MB). The default of 200 MB let the
+# uploader advertise a size the API would reject with a 413.
+maxUploadSize = 50
+
+[browser]
+gatherUsageStats = false
