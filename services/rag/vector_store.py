@@ -31,10 +31,27 @@ settings = get_settings()
 DEFAULT_SCORE_THRESHOLD = 0.35
 
 
+def retrieval_enabled() -> bool:
+    """True when a Qdrant endpoint is actually configured.
+
+    Callers must check this before constructing the store. Without it the
+    client falls back to a default host that does not exist in a deployed
+    container, so every report pays a failed connection and is then generated
+    ungrounded -- with nothing in the logs to distinguish that from retrieval
+    working, because the caller swallows the error.
+    """
+    return bool(settings.qdrant_url and settings.qdrant_url.strip())
+
+
 class MedicalKnowledgeStore:
     """Vector store for medical knowledge."""
-    
+
     def __init__(self):
+        if not retrieval_enabled():
+            raise RuntimeError(
+                "QDRANT_URL is not set, so retrieval is disabled. Check "
+                "retrieval_enabled() before constructing this store."
+            )
         # The API key was configurable but never passed, so a managed Qdrant
         # Cloud instance rejected every request.
         self.client = QdrantClient(

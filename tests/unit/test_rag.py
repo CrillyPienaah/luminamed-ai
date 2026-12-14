@@ -240,7 +240,7 @@ def _state(**overrides):
     return state
 
 
-def _run_findings(monkeypatch, knowledge_store, state):
+def _run_findings(monkeypatch, knowledge_store, state, retrieval_on=True):
     """Invoke the graph and return the prompt the findings agent built."""
     llm = FakeLLM([FINDINGS_JSON, "Impression.", '{"is_verified": true}'])
     monkeypatch.setattr(agent_graph, "ChatGoogleGenerativeAI", lambda **kw: llm)
@@ -248,6 +248,9 @@ def _run_findings(monkeypatch, knowledge_store, state):
     import types
     module = types.ModuleType("services.rag.vector_store")
     module.get_knowledge_store = lambda: knowledge_store
+    # The agent gates retrieval on this, so the stub has to offer the same
+    # interface the real module does or the import inside the agent fails.
+    module.retrieval_enabled = lambda: retrieval_on
     monkeypatch.setitem(sys.modules, "services.rag.vector_store", module)
 
     graph = agent_graph.create_report_graph()
@@ -265,6 +268,66 @@ def test_the_study_modality_is_passed_to_retrieval(monkeypatch):
     knowledge = RecordingStore()
     _run_findings(monkeypatch, knowledge, _state(modality="mri"))
     assert knowledge.calls[0]["modality"] == "mri"
+
+
+# --- Retrieval is off unless it is configured ----------------------------
+
+def test_retrieval_is_skipped_entirely_when_no_qdrant_url_is_configured(
+    monkeypatch,
+):
+    """qdrant_url used to default to localhost, which is not a Qdrant on a
+    deployed container. Production spent a year paying a failed connection on
+    every report and generating ungrounded, with nothing in the logs to
+    separate that from retrieval working. With no URL set the agent must not
+    reach for the store at all."""
+    knowledge = RecordingStore(results=[{
+        "text": "Pneumonia presents with focal consolidation.",
+        "source": "Radiology Atlas",
+    }])
+    prompt = _run_findings(monkeypatch, knowledge, _state(), retrieval_on=False)
+
+    assert knowledge.calls == []
+    assert "focal consolidation" not in prompt
+    assert "Medical Reference" not in prompt
+
+
+def test_retrieval_enabled_follows_the_configured_url(monkeypatch):
+    from services.rag import vector_store
+
+    monkeypatch.setattr(vector_store.settings, "qdrant_url", "")
+    assert vector_store.retrieval_enabled() is False
+
+    monkeypatch.setattr(vector_store.settings, "qdrant_url", "   ")
+    assert vector_store.retrieval_enabled() is False
+
+    monkeypatch.setattr(
+        vector_store.settings, "qdrant_url", "http://qdrant.internal:6333"
+    )
+    assert vector_store.retrieval_enabled() is True
+
+
+def test_the_store_refuses_to_construct_without_a_url(monkeypatch):
+    """Constructing it anyway would quietly fall back to a default host and
+    fail per request instead of failing loudly once."""
+    from services.rag import vector_store
+
+    monkeypatch.setattr(vector_store.settings, "qdrant_url", "")
+    with pytest.raises(RuntimeError, match="QDRANT_URL"):
+        vector_store.MedicalKnowledgeStore()
+
+
+def test_the_default_config_leaves_retrieval_off(monkeypatch):
+    """A localhost default reads like configuration and behaves like an
+    outage. The deployment must opt in explicitly.
+
+    Asserted against the class default with _env_file=None: a developer's local
+    .env may well point at a Qdrant they actually run, and that must not be
+    what decides the default a deployment inherits.
+    """
+    monkeypatch.delenv("QDRANT_URL", raising=False)
+    from apps.api.app.config import Settings
+
+    assert Settings(_env_file=None).qdrant_url == ""
 
 
 def test_retrieved_passages_reach_the_prompt(monkeypatch):

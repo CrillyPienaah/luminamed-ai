@@ -53,8 +53,13 @@ class Settings(BaseSettings):
     # Cache
     redis_url: str = "redis://localhost:6379/0"
     
-    # Vector DB
-    qdrant_url: str = "http://localhost:6333"
+    # Vector DB. Empty means retrieval is switched off, which is the honest
+    # default for a deployed container: a localhost default is not a working
+    # Qdrant, it is a connection attempt that fails on every single request
+    # while reading like configuration. Production ran that way for a year and
+    # generated ungrounded reports without ever raising. Set QDRANT_URL to turn
+    # retrieval on; services/rag/vector_store.retrieval_enabled() gates it.
+    qdrant_url: str = ""
     qdrant_api_key: Optional[str] = None
     qdrant_collection: str = "radiology_knowledge"
     

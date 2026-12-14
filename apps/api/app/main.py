@@ -11,6 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.security import APIKeyHeader
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+# The agent graph and the LLM client are synchronous. Calling them directly from
+# an `async def` handler runs them ON the event loop, so one report freezes the
+# whole process -- /health included -- for as long as the model takes. Three
+# calls at a 90s timeout each means minutes of total unavailability, which is
+# what "the API did not respond within 20s" in the portal was. Every blocking
+# call below is handed to the threadpool instead.
+from starlette.concurrency import run_in_threadpool
 import structlog
 
 from apps.api.app.config import get_settings
@@ -314,7 +321,7 @@ async def generate_report(
             "verification": {}
         }
         
-        result = graph.invoke(initial_state)
+        result = await run_in_threadpool(graph.invoke, initial_state)
         
         # Build structured report
         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
@@ -438,7 +445,9 @@ Task:
 
 Be clear, compassionate, and accurate. Don't add medical advice beyond what's in the report."""
 
-        response = llm.invoke([HumanMessage(content=prompt)])
+        response = await run_in_threadpool(
+            llm.invoke, [HumanMessage(content=prompt)]
+        )
         plain_text = response.content
         
         # Common radiology terms glossary
@@ -455,7 +464,9 @@ Be clear, compassionate, and accurate. Don't add medical advice beyond what's in
         
         # Generate brief summary
         summary_prompt = f"In 1-2 sentences, what is the main takeaway from this report?\n\n{request.report_text}"
-        summary_response = llm.invoke([HumanMessage(content=summary_prompt)])
+        summary_response = await run_in_threadpool(
+            llm.invoke, [HumanMessage(content=summary_prompt)]
+        )
         
         processing_time = time.perf_counter() - start_time
         LATENCY.labels(endpoint="/v1/explain").observe(processing_time)
@@ -542,7 +553,7 @@ async def analyze_dicom(
             "verification": {}
         }
         
-        result = graph.invoke(initial_state)
+        result = await run_in_threadpool(graph.invoke, initial_state)
         
         # No bounding boxes. These were previously generated as a fixed diagonal
         # staircase unrelated to the image, and the severity colour was derived
