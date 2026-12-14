@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from services.coding import NO_CODE_NOTE, VALIDATION_NOTE
 from services.storage import (
     AttestationRequired, Report, ReportFinalised, ReportNotFound,
     finalise_report, get_report, list_events, list_reports, session_scope,
@@ -58,6 +59,7 @@ class ReportDetail(ReportSummary):
     impression: str
     icd_codes: list[str]
     cpt_codes: list[str]
+    coding_note: Optional[str] = None
     verification: Optional[dict] = None
     model_version: Optional[str] = None
     ai_draft: dict
@@ -120,6 +122,10 @@ def to_summary(report: Report) -> ReportSummary:
 
 
 def to_detail(report: Report) -> ReportDetail:
+    # Derived rather than stored: the note is a fixed consequence of whether a
+    # code is present, and adding a column would need a migration the project
+    # has no mechanism for (create_all cannot ALTER an existing table).
+    cpt_codes = report.cpt_codes or []
     return ReportDetail(
         **_summary_fields(report),
         anatomical_region=report.anatomical_region,
@@ -128,7 +134,8 @@ def to_detail(report: Report) -> ReportDetail:
         findings=report.findings or [],
         impression=report.impression or "",
         icd_codes=report.icd_codes or [],
-        cpt_codes=report.cpt_codes or [],
+        cpt_codes=cpt_codes,
+        coding_note=VALIDATION_NOTE if cpt_codes else NO_CODE_NOTE,
         verification=report.verification,
         model_version=report.model_version,
         ai_draft=report.ai_draft or {},

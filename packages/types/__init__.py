@@ -16,13 +16,21 @@ class Modality(str, Enum):
 
 
 class AnatomicalRegion(str, Enum):
-    """Body regions for radiology."""
+    """Body regions for radiology.
+
+    Granular enough to pick a procedure code. "abdomen" and "retroperitoneum"
+    are separate because they bill differently: an abdominal ultrasound survey
+    is 76700, while a renal study is 76770, and collapsing the two would code
+    every kidney scan as an abdominal one.
+    """
     CHEST = "chest"
     ABDOMEN = "abdomen"
+    RETROPERITONEUM = "retroperitoneum"
     HEAD = "head"
     SPINE = "spine"
     EXTREMITY = "extremity"
     PELVIS = "pelvis"
+    BREAST = "breast"
     UNKNOWN = "unknown"
 
 
@@ -64,6 +72,12 @@ class RadiologyReport(BaseModel):
     impression: str
     icd_codes: List[str] = Field(default_factory=list)
     cpt_codes: List[str] = Field(default_factory=list)
+    coding_note: Optional[str] = Field(
+        None,
+        description="Why no code was assigned, or that an assigned code still "
+                    "needs a coder's sign-off. Shown with the codes so an "
+                    "empty field is never read as 'nothing to bill'.",
+    )
     metadata: ReportMetadata
 
 

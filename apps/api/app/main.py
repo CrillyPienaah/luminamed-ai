@@ -18,6 +18,11 @@ from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_
 # what "the API did not respond within 20s" in the portal was. Every blocking
 # call below is handed to the threadpool instead.
 from starlette.concurrency import run_in_threadpool
+
+from services.coding import (
+    NO_CODE_NOTE, QUALIFIER_LABELS, REQUIRED_QUALIFIER, VALIDATION_NOTE,
+    lookup_cpt, supported_qualifiers, supported_regions,
+)
 import structlog
 
 from apps.api.app.config import get_settings
@@ -154,6 +159,23 @@ async def _read_upload_within_limit(upload: UploadFile) -> bytes:
     return b"".join(chunks)
 
 
+def _technique_line(modality: Modality, region: AnatomicalRegion,
+                    exam_detail: str) -> str:
+    """Describe the exam from what was recorded about it.
+
+    Previously a fixed "<MODALITY> examination performed", which said nothing
+    the modality field did not already say and omitted the body part even when
+    it was known.
+    """
+    parts = [modality.value.upper()]
+    if region != AnatomicalRegion.UNKNOWN:
+        parts.append(f"of the {region.value.replace('_', ' ')}")
+    detail = QUALIFIER_LABELS.get(exam_detail or "")
+    if detail:
+        parts.append(f"({detail})")
+    return " ".join(parts) + " examination performed"
+
+
 def _prepare_image_base64(image_bytes: bytes) -> str:
     """Downscale an image if needed, then base64-encode it for the model.
 
@@ -269,11 +291,53 @@ async def metrics():
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
+@app.get("/v1/coding/options", dependencies=PROTECTED)
+async def coding_options():
+    """Regions and exam details the CPT table can actually answer for.
+
+    The portal builds its inputs from this rather than holding its own copy,
+    so a selectable combination is always one the table covers. Derived from
+    CPT_TABLE itself, so it cannot drift from the codes that get looked up.
+    """
+    REQUESTS.labels(endpoint="/v1/coding/options", method="GET").inc()
+    return {
+        "modalities": {
+            m.value: {
+                # Keyed by region, not flattened across the modality: the
+                # table has a 4-view chest radiograph but no 4-view abdomen.
+                "regions": {
+                    r.value: supported_qualifiers(m, r)
+                    for r in supported_regions(m)
+                },
+                "exam_detail_required": bool(REQUIRED_QUALIFIER.get(m)),
+                "exam_detail_prompt": REQUIRED_QUALIFIER.get(m, ""),
+            }
+            for m in Modality
+            if m != Modality.UNKNOWN and supported_regions(m)
+        },
+        "labels": QUALIFIER_LABELS,
+        "validation_note": VALIDATION_NOTE,
+        "no_code_note": NO_CODE_NOTE,
+    }
+
+
 @app.post("/v1/report", response_model=RadiologyReport, dependencies=PROTECTED)
 async def generate_report(
     image: UploadFile = File(..., description="Medical image (PNG/JPEG/DICOM)"),
     clinical_hint: str = Form("", description="Optional clinical context"),
     modality: str = Form("xray", description="Image modality"),
+    region: str = Form(
+        "unknown",
+        description="Body region examined. Recorded on the report and used to "
+                    "look up the procedure code.",
+    ),
+    exam_detail: str = Form(
+        "",
+        description="Detail needed to pick between procedure codes for this "
+                    "modality: views for radiography, contrast for CT/MRI, "
+                    "complete or limited for ultrasound. Omitted means no "
+                    "code is assigned.",
+    ),
 ):
     """Generate radiology report using multi-agent system."""
     start_time = time.perf_counter()
@@ -294,6 +358,25 @@ async def generate_report(
             status_code=400,
             detail=f"Unsupported modality: {modality}. "
                    f"Expected one of: {', '.join(m.value for m in Modality)}"
+        )
+
+    try:
+        parsed_region = AnatomicalRegion(region or "unknown")
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported region: {region}. "
+                   f"Expected one of: {', '.join(r.value for r in AnatomicalRegion)}"
+        )
+
+    # Rejected rather than ignored. A misspelt exam detail that is silently
+    # dropped produces a report whose coding note blames the table for a gap
+    # the caller could have fixed.
+    if exam_detail and exam_detail not in QUALIFIER_LABELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported exam_detail: {exam_detail}. Expected one of: "
+                   f"{', '.join(sorted(QUALIFIER_LABELS))}, or empty."
         )
 
     image_data = await _read_upload_within_limit(image)
@@ -345,23 +428,43 @@ async def generate_report(
 
         metadata = ReportMetadata(
             study_id=study_id,
+            # Taken from the request, not inferred from the image. It was
+            # hardcoded -- first to CHEST, which mislabelled every non-chest
+            # study, then to UNKNOWN, which made procedure coding impossible.
             modality=parsed_modality,
-            # Not inferred yet. Was hardcoded to CHEST, which mislabelled every
-            # non-chest study.
-            anatomical_region=AnatomicalRegion.UNKNOWN,
+            anatomical_region=parsed_region,
             model_version=settings.model_name,
             processing_time_ms=processing_time_ms,
             tokens_used=0,  # Not tracked yet; was hardcoded to 2000.
             verification_status=verification
         )
-        
+
+        # Billing codes come from a table keyed on what the exam was, never
+        # from the model. The graph's coding node is deliberately inert: see
+        # services/coding/procedure_codes.py.
+        cpt = lookup_cpt(parsed_modality, parsed_region, exam_detail or None)
+        if cpt.codes:
+            log.info(
+                "Procedure code assigned",
+                study_id=study_id,
+                cpt=cpt.code_values,
+                requires_validation=cpt.requires_validation,
+            )
+        else:
+            log.info(
+                "No procedure code assigned",
+                study_id=study_id,
+                reason=cpt.reason,
+            )
+
         report = RadiologyReport(
             clinical_indication=clinical_hint if clinical_hint else None,
-            technique=f"{modality.upper()} examination performed",
+            technique=_technique_line(parsed_modality, parsed_region, exam_detail),
             findings=findings,
             impression=result['impression'],
             icd_codes=result['codes'].get('icd_codes', []),
-            cpt_codes=result['codes'].get('cpt_codes', []),
+            cpt_codes=cpt.code_values,
+            coding_note=cpt.reason or VALIDATION_NOTE,
             metadata=metadata
         )
         
