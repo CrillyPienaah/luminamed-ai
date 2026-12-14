@@ -125,37 +125,48 @@ def create_report_graph():
         # the degradation is logged rather than printed, so an outage is
         # visible in production instead of vanishing into stdout.
         knowledge_context = ""
-        try:
-            from services.rag.vector_store import get_knowledge_store
-            knowledge_store = get_knowledge_store()
-            relevant_knowledge = knowledge_store.search(
-                query=state['clinical_hint'],
-                limit=3,
-                # Restricted to the study's own modality. The knowledge base is
-                # chest radiography only, and an unrestricted lookup handed a
-                # brain MR or abdominal CT three radiograph passages labelled
-                # "Medical Reference" -- worse than no grounding at all.
-                modality=state['modality'],
-            )
-            knowledge_context = "\n\n".join([
-                f"Medical Reference: {k['text']} "
-                f"(Source: {k.get('source', 'unattributed')})"
-                for k in relevant_knowledge
-            ])
+        from services.rag.vector_store import retrieval_enabled
+
+        if not retrieval_enabled():
+            # A deliberate configuration state, not a failure: say so plainly
+            # rather than logging a connection error once per report.
             log.info(
-                "Retrieval grounding applied",
+                "Retrieval not configured; generating without grounding",
                 study_id=state.get('study_id'),
-                modality=state['modality'],
-                passages=len(relevant_knowledge),
             )
-        except Exception as e:
-            log.warning(
-                "Retrieval unavailable; generating without grounding",
-                study_id=state.get('study_id'),
-                error=str(e),
-                error_type=type(e).__name__,
-            )
-            knowledge_context = ""
+        else:
+            try:
+                from services.rag.vector_store import get_knowledge_store
+                knowledge_store = get_knowledge_store()
+                relevant_knowledge = knowledge_store.search(
+                    query=state['clinical_hint'],
+                    limit=3,
+                    # Restricted to the study's own modality. The knowledge base
+                    # is chest radiography only, and an unrestricted lookup
+                    # handed a brain MR or abdominal CT three radiograph
+                    # passages labelled "Medical Reference" -- worse than no
+                    # grounding at all.
+                    modality=state['modality'],
+                )
+                knowledge_context = "\n\n".join([
+                    f"Medical Reference: {k['text']} "
+                    f"(Source: {k.get('source', 'unattributed')})"
+                    for k in relevant_knowledge
+                ])
+                log.info(
+                    "Retrieval grounding applied",
+                    study_id=state.get('study_id'),
+                    modality=state['modality'],
+                    passages=len(relevant_knowledge),
+                )
+            except Exception as e:
+                log.warning(
+                    "Retrieval unavailable; generating without grounding",
+                    study_id=state.get('study_id'),
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+                knowledge_context = ""
 
         # Build prompt with or without RAG context
         ref_instruction = 'Reference the medical knowledge sources when applicable.' if knowledge_context else ''
