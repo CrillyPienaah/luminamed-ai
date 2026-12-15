@@ -313,7 +313,11 @@ hallucination_score = 1 - (
 
 - All test data anonymized (DICOM tags stripped)
 - No real patient data in public repository
-- HIPAA-compliant processing architecture
+- **No compliance assessment has been carried out.** The system is not
+  HIPAA-, PIPEDA- or PHIPA-assessed. Report text is sent to a third-party
+  model API for processing, and the jurisdictional question — PIPEDA plus
+  provincial health privacy law in Canada, the Data Protection Act 2012
+  (Act 843) in Ghana — has not been worked through. See the README.
 
 ### Clinical Safety
 

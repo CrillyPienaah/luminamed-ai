@@ -36,7 +36,13 @@ export default function PatientPortal() {
         const data = await response.json();
         setExplanation(data);
       } else if (response.status === 429) {
-        setError("Too many requests right now. Please wait a moment and try again.");
+        // The proxy writes this one: it distinguishes "busy, retry later"
+        // from "broken", which matters to someone waiting on their results.
+        const data = await response.json().catch(() => null);
+        setError(
+          data?.detail ??
+            "The explanation service is busy right now. Please try again in a little while."
+        );
       } else {
         setError("Unable to generate an explanation right now. Please try again later.");
       }
@@ -67,20 +73,39 @@ export default function PatientPortal() {
         </div>
       </header>
 
-      {/* Compliance Badges */}
+      {/*
+        These were trust badges: "HIPAA Compliant" in green with a tick, and
+        "Secure & Private" in blue with a padlock.
+
+        Neither was true. The README and ARCHITECTURE both state plainly that
+        no compliance assessment has been done and that the system is not
+        HIPAA-, PIPEDA- or PHIPA-assessed -- so the badge contradicted the
+        project's own documentation on the one page patients actually read.
+        "Secure & Private" promised a patient their report stayed private
+        while it was being sent to a third-party model API.
+
+        What replaces them is what the code actually does. A green tick is a
+        promise, so nothing here wears one.
+      */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
         <div className="flex flex-wrap gap-3 justify-center text-sm">
-          <span className="inline-flex items-center px-4 py-1.5 bg-green-50 text-green-700 rounded-full font-medium border border-green-200">
+          <span className="inline-flex items-center px-4 py-1.5 bg-amber-50 text-amber-800 rounded-full font-medium border border-amber-200">
             <svg className="w-4 h-4 mr-1.5" fill="currentColor" viewBox="0 0 20 20">
-              <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
+              <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
             </svg>
-            HIPAA Compliant
+            Research use only
           </span>
-          <span className="inline-flex items-center px-4 py-1.5 bg-blue-50 text-blue-700 rounded-full font-medium border border-blue-200">
+          <span className="inline-flex items-center px-4 py-1.5 bg-gray-50 text-gray-700 rounded-full font-medium border border-gray-200">
             <svg className="w-4 h-4 mr-1.5" fill="currentColor" viewBox="0 0 20 20">
-              <path fillRule="evenodd" d="M5 9V7a5 5 0 0110 0v2a2 2 0 012 2v5a2 2 0 01-2 2H5a2 2 0 01-2-2v-5a2 2 0 012-2zm8-2v2H7V7a3 3 0 016 0z" clipRule="evenodd" />
+              <path fillRule="evenodd" d="M4.083 9h1.946c.089-1.546.383-2.97.837-4.118A6.004 6.004 0 004.083 9zM10 2a8 8 0 100 16 8 8 0 000-16zm0 2c-.076 0-.232.032-.465.262-.238.234-.497.623-.737 1.182-.389.907-.673 2.142-.766 3.556h3.936c-.093-1.414-.377-2.649-.766-3.556-.24-.56-.5-.948-.737-1.182C10.232 4.032 10.076 4 10 4zm3.971 5c-.089-1.546-.383-2.97-.837-4.118A6.004 6.004 0 0115.917 9h-1.946zm-2.003 2H8.032c.093 1.414.377 2.649.766 3.556.24.56.5.948.737 1.182.233.23.389.262.465.262.076 0 .232-.032.465-.262.238-.234.498-.623.737-1.182.389-.907.673-2.142.766-3.556zm1.166 4.118c.454-1.147.748-2.572.837-4.118h1.946a6.004 6.004 0 01-2.783 4.118zm-6.268 0C6.412 13.97 6.118 12.546 6.03 11H4.083a6.004 6.004 0 002.783 4.118z" clipRule="evenodd" />
             </svg>
-            Secure & Private
+            Sent to an external AI service
+          </span>
+          <span className="inline-flex items-center px-4 py-1.5 bg-gray-50 text-gray-700 rounded-full font-medium border border-gray-200">
+            <svg className="w-4 h-4 mr-1.5" fill="currentColor" viewBox="0 0 20 20">
+              <path fillRule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zM6.293 6.707a1 1 0 010-1.414l3-3a1 1 0 011.414 0l3 3a1 1 0 01-1.414 1.414L11 5.414V13a1 1 0 11-2 0V5.414L7.707 6.707a1 1 0 01-1.414 0z" clipRule="evenodd" />
+            </svg>
+            Not saved by this tool
           </span>
           <span className="inline-flex items-center px-4 py-1.5 bg-purple-50 text-purple-700 rounded-full font-medium border border-purple-200">
             <svg className="w-4 h-4 mr-1.5" fill="currentColor" viewBox="0 0 20 20">

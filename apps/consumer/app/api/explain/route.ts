@@ -60,9 +60,24 @@ export async function POST(request: Request) {
     if (!upstream.ok) {
       // Do not forward upstream error bodies to the browser.
       console.error(`Explain upstream failed: ${upstream.status} ${text}`);
+
+      // "Try again later" and "this is broken" call for different actions
+      // from the reader. Collapsing both into one message leaves someone
+      // waiting on a result that a retry in an hour would have produced.
+      if (upstream.status === 429) {
+        return NextResponse.json(
+          {
+            detail:
+              "The explanation service is busy right now. Please try again " +
+              "in a little while - your report has not been lost.",
+          },
+          { status: 429 }
+        );
+      }
+
       return NextResponse.json(
         { detail: "Unable to generate an explanation right now." },
-        { status: upstream.status === 429 ? 429 : 502 }
+        { status: 502 }
       );
     }
 
